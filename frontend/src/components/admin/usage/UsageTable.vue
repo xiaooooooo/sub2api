@@ -206,10 +206,22 @@
           </div>
         </template>
 
+        <template #cell-cache_hit_rate="{ row }">
+          <span v-if="isImageUsage(row)" class="text-sm text-gray-400 dark:text-gray-500">-</span>
+          <span
+            v-else
+            class="inline-flex min-w-16 justify-center whitespace-nowrap rounded bg-sky-50 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 ring-1 ring-inset ring-sky-100 dark:bg-sky-500/10 dark:text-sky-400 dark:ring-sky-500/20"
+          >{{ formatCacheHitRate(row) }}</span>
+        </template>
+
         <template #cell-cost="{ row }">
           <div class="text-sm">
             <div class="flex items-center gap-1.5">
               <span class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
+              <span
+                :title="t('usage.rate')"
+                class="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-orange-100 px-1.5 py-0.5 text-xs font-medium tabular-nums text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
+              >×{{ formatMultiplier(row.rate_multiplier ?? 1) }}</span>
               <span
                 v-if="row.long_context_billing_applied"
                 data-testid="long-context-billing-marker"
@@ -635,6 +647,13 @@ const showUpstreamEndpoint = props.showUpstreamEndpoint
 const ipGeoBatchLoading = ref(false)
 
 const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 'ip_address'))
+
+function formatCacheHitRate(row: AdminUsageLog): string {
+  const cacheReadTokens = row.cache_read_tokens ?? 0
+  const totalPromptTokens = (row.input_tokens ?? 0) + cacheReadTokens + (row.cache_creation_tokens ?? 0)
+  const rate = totalPromptTokens > 0 ? (cacheReadTokens / totalPromptTokens) * 100 : 0
+  return `${rate.toFixed(1)}%`
+}
 
 const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
   const requested = row.reasoning_effort?.trim() || ''
