@@ -58,7 +58,7 @@
               </div>
             </div>
 
-            <div class="grid gap-3 sm:grid-cols-3">
+            <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <div
                 data-testid="profile-overview-metric-balance"
                 class="rounded-2xl bg-white/85 px-4 py-3 shadow-sm ring-1 ring-white/70 dark:bg-dark-900/60 dark:ring-dark-700"
@@ -68,6 +68,17 @@
                 </p>
                 <p class="mt-1 text-lg font-semibold text-gray-900 dark:text-white">
                   {{ formatCurrency(user?.balance || 0) }}
+                </p>
+              </div>
+              <div
+                data-testid="profile-overview-metric-points"
+                class="min-w-0 rounded-2xl bg-white/85 px-4 py-3 shadow-sm ring-1 ring-white/70 dark:bg-dark-900/60 dark:ring-dark-700"
+              >
+                <p class="text-xs font-medium uppercase tracking-[0.16em] text-gray-400 dark:text-gray-500">
+                  {{ t('profile.accountPoints') }}
+                </p>
+                <p class="mt-1 break-words text-lg font-semibold text-gray-900 dark:text-white">
+                  {{ accountPoints }}
                 </p>
               </div>
               <div
@@ -207,7 +218,10 @@ const props = withDefaults(defineProps<{
   wechatMpEnabled: undefined,
 })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const accountPoints = computed(() => new Intl.NumberFormat(locale.value, {
+  maximumFractionDigits: 2,
+}).format((props.user?.balance ?? 0) * 1000))
 
 function normalizeBindingStatus(binding: boolean | UserAuthBindingStatus | undefined): boolean | null {
   if (typeof binding === 'boolean') {

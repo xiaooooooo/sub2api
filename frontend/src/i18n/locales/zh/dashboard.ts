@@ -828,6 +828,7 @@ export default {
     title: '个人设置',
     description: '管理您的账户信息和设置',
     accountBalance: '账户余额',
+    accountPoints: '账户积分',
     concurrencyLimit: '并发限制',
     rpmLimit: 'RPM 限制',
     rpmUnlimited: '不限制',

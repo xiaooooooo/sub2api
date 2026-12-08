@@ -27,8 +27,10 @@ vi.mock('vue-i18n', async (importOriginal) => {
   return {
     ...actual,
     useI18n: () => ({
+      locale: { value: 'en' },
       t: (key: string, params?: Record<string, string>) => {
         if (key === 'profile.accountBalance') return 'Account Balance'
+        if (key === 'profile.accountPoints') return 'Account Points'
         if (key === 'profile.concurrencyLimit') return 'Concurrency Limit'
         if (key === 'profile.memberSince') return 'Member Since'
         if (key === 'profile.administrator') return 'Administrator'
@@ -71,6 +73,37 @@ function createUser(overrides: Partial<User> = {}): User {
 }
 
 describe('ProfileInfoCard', () => {
+  it.each([
+    [888672.12, '888,672,120'],
+    [1.234567, '1,234.57'],
+    [0.00001, '0.01'],
+    [1.0001, '1,000.1'],
+    [0, '0'],
+    [-0.00125, '-1.25'],
+  ])('shows points converted from the full balance %s', (balance, points) => {
+    const wrapper = mount(ProfileInfoCard, {
+      props: { user: createUser({ balance }) },
+      global: { stubs: { Icon: true } },
+    })
+    const card = wrapper.get('[data-testid="profile-overview-metric-points"]')
+    expect(card.get('p:first-child').text()).toBe('Account Points')
+    expect(card.get('p:last-child').text()).toBe(points)
+    wrapper.unmount()
+  })
+
+  it('updates points when the user balance refreshes', async () => {
+    const wrapper = mount(ProfileInfoCard, {
+      props: { user: null },
+      global: { stubs: { Icon: true } },
+    })
+    expect(wrapper.get('[data-testid="profile-overview-metric-points"] p:last-child').text())
+      .toBe('0')
+    await wrapper.setProps({ user: createUser({ role: 'admin', balance: 2.34567 }) })
+    expect(wrapper.get('[data-testid="profile-overview-metric-points"] p:last-child').text())
+      .toBe('2,345.67')
+    wrapper.unmount()
+  })
+
   it.each([
     { avatar_source: 'dingtalk', username_source: 'dingtalk' },
     { profile_sources: { avatar: { provider: 'dingtalk' }, username: { provider: 'dingtalk' } } },

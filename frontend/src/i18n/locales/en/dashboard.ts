@@ -824,6 +824,7 @@ export default {
     title: 'Profile Settings',
     description: 'Manage your account information and settings',
     accountBalance: 'Account Balance',
+    accountPoints: 'Account Points',
     concurrencyLimit: 'Concurrency Limit',
     rpmLimit: 'RPM Limit',
     rpmUnlimited: 'Unlimited',
