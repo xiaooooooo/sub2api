@@ -351,6 +351,7 @@ export default {
     cacheCreationTokensLabel: 'Cache Creation',
     cacheReadTokensLabel: 'Cache Read',
     totalCost: 'Total Cost',
+    consumedPoints: 'Points Consumed',
     standardCost: 'Standard',
     actualCost: 'Actual',
     accountCost: 'Cost',

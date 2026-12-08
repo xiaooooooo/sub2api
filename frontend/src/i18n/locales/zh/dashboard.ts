@@ -356,6 +356,7 @@ export default {
     cacheCreationTokensLabel: '缓存创建',
     cacheReadTokensLabel: '缓存读取',
     totalCost: '总消费',
+    consumedPoints: '消耗积分',
     standardCost: '标准',
     actualCost: '实际',
     accountCost: '成本',

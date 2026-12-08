@@ -14,6 +14,7 @@ const messages: Record<string, string> = {
   'usage.cacheCreationTokensLabel': 'Cache Creation',
   'usage.cacheReadTokensLabel': 'Cache Read',
   'usage.totalCost': 'Total Cost',
+  'usage.consumedPoints': 'Points Consumed',
   'usage.accountCost': 'Cost',
   'usage.standardCost': 'Standard',
   'usage.avgDuration': 'Avg Duration',
@@ -24,6 +25,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
+      locale: { value: 'en' },
       t: (key: string) => messages[key] ?? key,
     }),
   }
@@ -44,6 +46,34 @@ const stats = {
 }
 
 describe('UsageStatsCards', () => {
+  it.each([
+    [1.2345, '1,234.5'],
+    [1.234567, '1,234.57'],
+    [0.00001, '0.01'],
+    [0, '0'],
+  ])('converts actual consumption %s to points', (cost, expected) => {
+    const wrapper = mount(UsageStatsCards, {
+      props: { stats: { ...stats, total_actual_cost: cost, total_cost: 99 }, showConsumedPoints: true },
+      global: { stubs: { Icon: true, Teleport: true } },
+    })
+    expect(wrapper.get('[data-testid="usage-consumed-points-value"]').text()).toBe(expected)
+    wrapper.unmount()
+  })
+
+  it('refreshes points with filtered statistics and handles empty statistics', async () => {
+    const wrapper = mount(UsageStatsCards, {
+      props: { stats, showConsumedPoints: true },
+      global: { stubs: { Icon: true, Teleport: true } },
+    })
+    await wrapper.setProps({ stats: { ...stats, total_actual_cost: 2.34567 } })
+    expect(wrapper.get('[data-testid="usage-consumed-points-value"]').text()).toBe('2,345.67')
+    await wrapper.setProps({ stats: null })
+    expect(wrapper.get('[data-testid="usage-consumed-points-value"]').text()).toBe('0')
+    await wrapper.setProps({ showConsumedPoints: false })
+    expect(wrapper.find('[data-testid="usage-consumed-points"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows cache token breakdown values', () => {
     const wrapper = mount(UsageStatsCards, {
       props: {

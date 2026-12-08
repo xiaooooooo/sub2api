@@ -1,5 +1,5 @@
 <template>
-  <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+  <div class="grid grid-cols-2 gap-4" :class="showConsumedPoints ? 'xl:grid-cols-5' : 'lg:grid-cols-4'">
     <div class="card p-4 flex items-center gap-3">
       <div class="rounded-lg bg-blue-100 p-2 dark:bg-blue-900/30 text-blue-600">
         <Icon name="document" size="md" />
@@ -77,6 +77,16 @@
         </p>
       </div>
     </div>
+    <div v-if="showConsumedPoints" data-testid="usage-consumed-points" class="card min-w-0 p-4 flex items-center gap-3">
+      <div class="shrink-0 rounded-lg bg-green-100 p-2 dark:bg-green-900/30 text-green-600">
+        <Icon name="dollar" size="md" />
+      </div>
+      <div class="min-w-0 flex-1">
+        <p class="text-xs font-medium text-gray-500">{{ t('usage.consumedPoints') }}</p>
+        <p data-testid="usage-consumed-points-value" class="break-words text-xl font-bold text-green-600">{{ consumedPoints }}</p>
+        <p class="text-xs text-gray-400">{{ t('usage.inSelectedRange') }}</p>
+      </div>
+    </div>
     <div class="card p-4 flex items-center gap-3">
       <div class="rounded-lg bg-purple-100 p-2 dark:bg-purple-900/30 text-purple-600">
         <Icon name="clock" size="md" />
@@ -98,12 +108,17 @@ const props = withDefaults(defineProps<{
   stats: (AdminUsageStatsResponse | UsageStatsResponse) | null
   showAccountCost?: boolean
   strikeStandardCost?: boolean
+  showConsumedPoints?: boolean
 }>(), {
   showAccountCost: true,
   strikeStandardCost: false,
+  showConsumedPoints: false,
 })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const consumedPoints = computed(() => new Intl.NumberFormat(locale.value, {
+  maximumFractionDigits: 2,
+}).format((props.stats?.total_actual_cost ?? 0) * 1000))
 
 const totalAccountCost = computed(() => {
   const stats = props.stats as (AdminUsageStatsResponse & { total_account_cost?: number }) | null
