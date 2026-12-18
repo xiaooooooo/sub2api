@@ -21,6 +21,7 @@ import (
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 	beginUpstreamResponseModelObservation(c)
+	cacheProbe := openAICacheHistory.begin(c, account, body)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
@@ -479,7 +480,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		if normalizeOpenAIResponseFormatSchemas(decoded) {
+		if account.IsOpenAIApiKey() && !requestView.patchesDisabled {
+			// Re-encoding the entire request for an output schema fix would also
+			// reorder tool properties and input history in the prompt prefix.
+			for _, field := range []string{"text", "response_format"} {
+				if normalizeOpenAIResponseFormatSchemas(map[string]any{field: decoded[field]}) {
+					markPatchSet(field, decoded[field])
+				}
+			}
+		} else if normalizeOpenAIResponseFormatSchemas(decoded) {
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized Responses JSON schema compatibility")
 		}
@@ -1148,6 +1157,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			proxyURL = account.Proxy.URL()
 		}
 
+		if cacheProbe != nil {
+			cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
+		}
 		// Send request
 		upstreamStart := time.Now()
 		// Snapshot the client-visible byte count before the attempt so the reset
@@ -1413,6 +1425,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			searchCount = nonStreamResult.searchCount
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		if cacheProbe != nil && openAICacheHistory.record(cacheProbe, usage) {
+			cacheProbe.logDrop(ctx)
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
