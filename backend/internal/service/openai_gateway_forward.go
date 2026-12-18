@@ -1146,6 +1146,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	var firstDispatch time.Time
 	for {
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -1178,12 +1179,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		// Send request
 		upstreamStart := time.Now()
+		var timing *openAIOutputTiming
+		if reqStream && cacheProbe != nil {
+			if firstDispatch.IsZero() {
+				firstDispatch = upstreamStart
+			}
+			timing = &openAIOutputTiming{dispatch: upstreamStart}
+			upstreamReq = timing.trace(upstreamReq)
+		}
 		// Snapshot the client-visible byte count before the attempt so the reset
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
-		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		headersAt := time.Now()
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, headersAt.Sub(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -1412,6 +1422,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
+			if timing != nil && !streamResult.visibleFlushedAt.IsZero() {
+				timing.log(ctx, c, cacheProbe, firstDispatch, headersAt, streamResult, len(body))
+			}
 			responseID = strings.TrimSpace(streamResult.responseID)
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes

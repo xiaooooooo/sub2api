@@ -41,7 +41,8 @@ func TestOpenAICacheForwardSchemaPreservesPrefix(t *testing.T) {
 			body = []byte(strings.Replace(string(body), `"model":`, `"stream":true,"model":`, 1))
 			contentType = "text/event-stream"
 			cached = 3000
-			response = `data: {"type":"response.completed","response":{"id":"resp_example","status":"completed","usage":{"input_tokens":12500,"input_tokens_details":{"cached_tokens":3000},"output_tokens":10}}}` + "\n\n"
+			response = `data: {"type":"response.output_text.delta","delta":"private-output"}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"id":"resp_example","status":"completed","usage":{"input_tokens":12500,"input_tokens_details":{"cached_tokens":3000},"output_tokens":10}}}` + "\n\n"
 		}
 		upstream := &httpUpstreamRecorder{resp: &http.Response{
 			StatusCode: 200, Header: http.Header{"Content-Type": {contentType}},
@@ -54,6 +55,8 @@ func TestOpenAICacheForwardSchemaPreservesPrefix(t *testing.T) {
 		c.Request.Header.Set("Session_id", "test-thread-"+t.Name()+timeSeed)
 		c.Set("api_key", &APIKey{ID: 11})
 		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		SetOpsLatencyMs(c, OpsAuthLatencyMsKey, 17)
+		SetOpsLatencyMs(c, OpsRoutingLatencyMsKey, 23)
 		result, err := svc.Forward(ctx, c, account, body)
 		require.NoError(t, err)
 		require.Equal(t, cached, result.Usage.CacheReadInputTokens)
@@ -67,6 +70,21 @@ func TestOpenAICacheForwardSchemaPreservesPrefix(t *testing.T) {
 			require.Equal(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(out, path).Raw, path)
 		}
 	}
+	timings := logs.FilterMessage("openai.first_visible_output").All()
+	require.Len(t, timings, 1)
+	timing := timings[0].ContextMap()
+	require.Equal(t, int64(17), timing["auth_ms"])
+	require.Equal(t, int64(23), timing["routing_ms"])
+	require.Equal(t, int64(0), timing["prior_attempts_ms"])
+	require.NotContains(t, timing, "connection_reused", "mock transport has no connection trace")
+	for _, key := range []string{"prepare_ms", "headers_ms", "headers_to_visible_ms", "visible_to_flush_ms", "forward_to_flush_ms"} {
+		require.GreaterOrEqual(t, timing[key], int64(0), key)
+	}
+	timingJSON, err := json.Marshal(timing)
+	require.NoError(t, err)
+	for _, secret := range []string{"private-output", "test-key", "test-thread", "demo", "first message", "stable"} {
+		require.NotContains(t, string(timingJSON), secret)
+	}
 	drops := logs.FilterMessage("openai.cache_read_drop").All()
 	require.Len(t, drops, 1)
 	fields := drops[0].ContextMap()
@@ -77,6 +95,17 @@ func TestOpenAICacheForwardSchemaPreservesPrefix(t *testing.T) {
 	require.NoError(t, err)
 	for _, secret := range []string{"test-key", "test-thread", "demo", "first", "stable"} {
 		require.NotContains(t, string(encoded), secret)
+	}
+}
+
+func BenchmarkOpenAICacheFingerprintLargeInput(b *testing.B) {
+	item := `{"role":"user","content":"` + strings.Repeat("a", 1024) + `"}`
+	body := []byte(`{"model":"example","input":[` + strings.Repeat(item+",", 399) + item + `],"tools":[]}`)
+	prior, _ := fingerprintCacheRequest(body, cacheFingerprint{})
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		fingerprintCacheRequest(body, prior)
 	}
 }
 

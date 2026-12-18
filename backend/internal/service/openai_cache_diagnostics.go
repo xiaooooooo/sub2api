@@ -39,21 +39,34 @@ func cacheDigest(value string) uint64 { return maphash.String(cacheDiagnosticSee
 // Compare only the old items when the client appends a turn. Also fingerprint
 // the full new history so the next turn can use it without retaining any items.
 func fingerprintCacheRequest(body []byte, previous cacheFingerprint) (cacheFingerprint, bool) {
-	root := gjson.ParseBytes(body)
-	key := strings.TrimSpace(root.Get("prompt_cache_key").String())
+	// Walk the large input array only once while locating top-level fields.
+	// Keep the first occurrence, as gjson.Get does, and ignore unknown keys.
+	fields := make(map[string]gjson.Result, 11)
+	gjson.ParseBytes(body).ForEach(func(k, v gjson.Result) bool {
+		name := k.String()
+		switch name {
+		case "model", "tools", "instructions", "text", "response_format", "previous_response_id", "input",
+			"prompt_cache_key", "prompt_cache_options", "prompt_cache_retention", "prompt_cache_breakpoint":
+			if _, seen := fields[name]; !seen {
+				fields[name] = v
+			}
+		}
+		return true
+	})
+	key := strings.TrimSpace(fields["prompt_cache_key"].String())
 	f := cacheFingerprint{
-		key: cacheDigest(key), hasKey: key != "", model: cacheDigest(root.Get("model").String()),
-		tools: cacheDigest(root.Get("tools").Raw), instructions: cacheDigest(root.Get("instructions").Raw),
-		options:          cacheDigest(root.Get("prompt_cache_options").Raw + "|" + root.Get("prompt_cache_retention").Raw),
-		format:           cacheDigest(root.Get("text.format").Raw + "|" + root.Get("response_format").Raw),
-		previousResponse: cacheDigest(root.Get("previous_response_id").Raw),
+		key: cacheDigest(key), hasKey: key != "", model: cacheDigest(fields["model"].String()),
+		tools: cacheDigest(fields["tools"].Raw), instructions: cacheDigest(fields["instructions"].Raw),
+		options:          cacheDigest(fields["prompt_cache_options"].Raw + "|" + fields["prompt_cache_retention"].Raw),
+		format:           cacheDigest(fields["text"].Get("format").Raw + "|" + fields["response_format"].Raw),
+		previousResponse: cacheDigest(fields["previous_response_id"].Raw),
 	}
 	var history, marks maphash.Hash
 	history.SetSeed(cacheDiagnosticSeed)
 	marks.SetSeed(cacheDiagnosticSeed)
 	// maphash guarantees WriteString and WriteByte never fail.
-	_, _ = marks.WriteString(root.Get("prompt_cache_breakpoint").Raw)
-	input := root.Get("input")
+	_, _ = marks.WriteString(fields["prompt_cache_breakpoint"].Raw)
+	input := fields["input"]
 	if !input.IsArray() {
 		f.items = -1
 		f.input = cacheDigest(input.Raw)
