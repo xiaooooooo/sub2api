@@ -166,6 +166,14 @@ func (c schedulerTestConcurrencyCache) GetAccountsLoadBatch(ctx context.Context,
 	return out, nil
 }
 
+func (c schedulerTestConcurrencyCache) IncrementAccountWaitCount(ctx context.Context, id int64, limit int) (bool, error) {
+	return c.waitCounts[id] < limit, nil
+}
+
+func (c schedulerTestConcurrencyCache) DecrementAccountWaitCount(context.Context, int64) error {
+	return nil
+}
+
 func (c schedulerTestConcurrencyCache) GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error) {
 	if c.waitCounts != nil {
 		if count, ok := c.waitCounts[accountID]; ok {
@@ -2671,6 +2679,83 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyEscapeByEr
 	require.Equal(t, int64(21201), cache.sessionBindings["openai:session_hash_sticky_error_rate"])
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
+	}
+}
+
+type stickyRetryCache struct {
+	schedulerTestConcurrencyCache
+	queued           int
+	availableOnRetry bool
+	cancel           context.CancelFunc
+}
+
+func (c *stickyRetryCache) IncrementAccountWaitCount(_ context.Context, id int64, limit int) (bool, error) {
+	c.queued++
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.availableOnRetry {
+		c.acquireResults[id] = true
+	}
+	return true, nil
+}
+
+func (c *stickyRetryCache) DecrementAccountWaitCount(context.Context, int64) error {
+	c.queued--
+	return nil
+}
+
+func TestOpenAIStickyBriefWait(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		recovers, cancel bool
+	}{
+		{"recovers", true, false}, {"spillover", false, false}, {"cancel", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			groupID := int64(1001)
+			primary := Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5, GroupIDs: []int64{groupID}}
+			backup := primary
+			backup.ID, backup.Priority = 12, 1
+			bindings := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:brief": primary.ID}}
+			slots := &stickyRetryCache{availableOnRetry: tc.recovers}
+			slots.acquireResults = map[int64]bool{primary.ID: false, backup.ID: true}
+			if tc.cancel {
+				slots.cancel = cancel
+			}
+			cfg := &config.Config{}
+			cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+			cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Millisecond
+			svc := &OpenAIGatewayService{cfg: cfg, cache: bindings, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{primary, backup}}, rateLimitService: newOpenAIAdvancedSchedulerRateLimitService("true"), concurrencyService: NewConcurrencyService(slots)}
+			choose := func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+				return svc.SelectAccountWithScheduler(ctx, &groupID, "", "brief", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+			}
+			selection, decision, err := choose()
+			require.Zero(t, slots.queued)
+			if tc.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Nil(t, selection)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, selection.Acquired)
+			selection.ReleaseFunc()
+			require.Equal(t, tc.recovers, decision.StickySessionHit)
+			if tc.recovers {
+				require.Equal(t, primary.ID, selection.Account.ID)
+			} else {
+				require.Equal(t, backup.ID, selection.Account.ID)
+			}
+			require.NoError(t, svc.BindStickySessionAfterProfitAdmission(ctx, &groupID, selection.SessionHashForBinding("brief"), selection.Account.ID))
+			require.Equal(t, primary.ID, bindings.sessionBindings["openai:brief"])
+			slots.acquireResults[primary.ID] = true
+			next, _, err := choose()
+			require.NoError(t, err)
+			require.Equal(t, primary.ID, next.Account.ID)
+			next.ReleaseFunc()
+		})
 	}
 }
 

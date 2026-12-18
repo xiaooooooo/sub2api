@@ -503,6 +503,8 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if selection != nil && selection.Account != nil {
 		decision.SelectedAccountID = selection.Account.ID
 		decision.SelectedAccountType = selection.Account.Type
+		// A temporary spillover must survive the handler's post-wait bind too.
+		selection.preserveStickyBinding = req.PreserveStickyBinding
 		if req.StickyWeighted {
 			if req.StickyPreviousAccountID > 0 && selection.Account.ID == req.StickyPreviousAccountID {
 				decision.StickyPreviousHit = true
@@ -605,6 +607,13 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	if acquireErr != nil && req.DisableStickyEscape {
 		return nil, false, acquireErr
 	}
+	if acquireErr == nil && result != nil && !result.Acquired && escapeCfg.enabled && !req.DisableStickyEscape && account.IsOpenAIApiKey() && req.RequiredImageCapability == "" {
+		if retry := s.retryBusyStickySlot(ctx, account); retry != nil && retry.Acquired {
+			result = retry
+		} else if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+	}
 	if acquireErr == nil && result != nil && result.Acquired {
 		if !req.PreserveStickyBinding {
 			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
@@ -640,6 +649,36 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		}), false, nil
 	}
 	return nil, false, nil
+}
+
+// Give a healthy conversation one bounded retry before moving it to a cold
+// account. Use the shared queue limit and skip the delay when it is full.
+func (s *defaultOpenAIAccountScheduler) retryBusyStickySlot(ctx context.Context, account *Account) *AcquireResult {
+	cfg := s.service.schedulingConfig()
+	grace := min(250*time.Millisecond, cfg.StickySessionWaitTimeout)
+	concurrency := s.service.concurrencyService
+	if grace <= 0 || cfg.StickySessionMaxWaiting <= 0 || concurrency == nil || concurrency.cache == nil || ctx.Err() != nil {
+		return nil
+	}
+	// The normal wait helper fails open on a cache error. Only decrement a
+	// counter we actually incremented for this optional retry.
+	queued, err := concurrency.cache.IncrementAccountWaitCount(ctx, account.ID, cfg.StickySessionMaxWaiting)
+	if err != nil || !queued {
+		return nil
+	}
+	defer concurrency.DecrementAccountWaitCount(ctx, account.ID)
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-timer.C:
+		result, err := s.service.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+		if err != nil {
+			return nil
+		}
+		return result
+	}
 }
 
 func openAIAccountSchedulingPriority(account *Account) int {
