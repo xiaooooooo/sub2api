@@ -51,7 +51,8 @@ func fingerprintCacheRequest(body []byte, previous cacheFingerprint) (cacheFinge
 	var history, marks maphash.Hash
 	history.SetSeed(cacheDiagnosticSeed)
 	marks.SetSeed(cacheDiagnosticSeed)
-	marks.WriteString(root.Get("prompt_cache_breakpoint").Raw)
+	// maphash guarantees WriteString and WriteByte never fail.
+	_, _ = marks.WriteString(root.Get("prompt_cache_breakpoint").Raw)
 	input := root.Get("input")
 	if !input.IsArray() {
 		f.items = -1
@@ -61,12 +62,12 @@ func fingerprintCacheRequest(body []byte, previous cacheFingerprint) (cacheFinge
 	}
 	changed := previous.items != 0
 	input.ForEach(func(_, item gjson.Result) bool {
-		history.WriteString(item.Raw)
-		history.WriteByte(0)
+		_, _ = history.WriteString(item.Raw)
+		_ = history.WriteByte(0)
 		if mark := item.Get("prompt_cache_breakpoint"); mark.Exists() {
-			marks.WriteString(strconv.Itoa(f.items))
-			marks.WriteString(mark.Raw)
-			marks.WriteByte(0)
+			_, _ = marks.WriteString(strconv.Itoa(f.items))
+			_, _ = marks.WriteString(mark.Raw)
+			_ = marks.WriteByte(0)
 		}
 		f.items++
 		if f.items == previous.items {
