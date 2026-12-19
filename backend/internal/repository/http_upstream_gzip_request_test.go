@@ -3,16 +3,158 @@ package repository
 import (
 	"compress/gzip"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 func newGzipTestService(hosts ...string) *httpUpstreamService {
-	return &httpUpstreamService{cfg: &config.Config{Gateway: config.GatewayConfig{UpstreamGzipRequestHosts: hosts}}}
+	cfg := &config.Config{Gateway: config.GatewayConfig{UpstreamGzipRequestHosts: hosts}}
+	return NewHTTPUpstream(cfg).(*httpUpstreamService)
+}
+
+type gzipRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f gzipRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestUpstreamGzipAutoFallback(t *testing.T) {
+	svc := newGzipTestService()
+	svc.cfg.Gateway.UpstreamGzipAuto = true
+	body := gzipRepeatableJSON()
+	var encodings []string
+	base := gzipRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		encoding := req.Header.Get("Content-Encoding")
+		encodings = append(encodings, encoding)
+		if encoding == "gzip" {
+			if gunzipTestBody(t, req.Body) != body {
+				t.Fatal("corrupt gzip payload")
+			}
+		} else {
+			raw, err := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			if err != nil || string(raw) != body || req.ContentLength != int64(len(body)) || req.Header.Get("Content-Type") != "application/json" {
+				t.Fatal("plain request did not preserve original bytes and headers")
+			}
+		}
+		if len(encodings) == 1 {
+			return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unsupported_content_encoding"}}`))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	client := svc.httpClientWithGzip(&http.Client{Transport: base})
+	for i, host := range []string{"api.test", "API.test", "api.test:8443", "new.test", "api.test"} {
+		req := newGzipJSONRequest(t, host, body)
+		if i == 4 {
+			svc.gzipUnsupported.Delete(gzipOrigin(req)) // simulate expiry
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("unexpected status %d", resp.StatusCode)
+		}
+	}
+	if got := strings.Join(encodings, ","); got != "gzip,,,gzip,gzip,gzip" {
+		t.Fatalf("unexpected encodings %q", got)
+	}
+}
+
+func TestUpstreamGzipAutoRetryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		message   string
+		wantCalls int
+	}{
+		{"encoding header", 415, "", 2},
+		{"explicit message", 400, `{"message":"Unsupported Content-Encoding: gzip"}`, 2},
+		{"string error", 415, `{"error":"gzip is not supported"}`, 2},
+		{"media type", 415, "unsupported media type", 1},
+		{"invalid input", 400, "invalid JSON", 1},
+		{"large error", 400, strings.Repeat("x", 10000), 1},
+		{"auth", 401, "unsupported content-encoding", 1},
+		{"rate limited", 429, "unsupported content-encoding", 1},
+		{"server", 503, "unsupported content-encoding", 1},
+		{"network error", 0, "", 1},
+		{"SSE", 200, "data: hello", 1},
+		{"allowlist only", 400, "unsupported content-encoding", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newGzipTestService("api.test")
+			svc.cfg.Gateway.UpstreamGzipAuto = tc.name != "allowlist only"
+			calls := 0
+			reader := strings.NewReader(tc.message)
+			base := gzipRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				_ = req.Body.Close()
+				if tc.status == 0 {
+					return nil, errors.New("timeout")
+				}
+				headers := make(http.Header)
+				if tc.name == "encoding header" {
+					headers.Set("Accept-Encoding", "identity")
+				}
+				if tc.status == 200 {
+					headers.Set("Content-Type", "text/event-stream")
+				}
+				reader.Reset(tc.message)
+				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(reader)}, nil
+			})
+			client := svc.httpClientWithGzip(&http.Client{Transport: base})
+			resp, err := client.Do(newGzipJSONRequest(t, "api.test", gzipRepeatableJSON()))
+			if calls != tc.wantCalls || (err != nil) != (tc.status == 0) {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+				if tc.status == 200 && reader.Len() != len(tc.message) {
+					t.Fatal("stream was read before returning to caller")
+				}
+				data, err := io.ReadAll(resp.Body)
+				if err != nil || string(data) != tc.message {
+					t.Fatal("response was not preserved")
+				}
+			}
+		})
+	}
+}
+
+func TestUpstreamGzipAutoConcurrent(t *testing.T) {
+	svc := newGzipTestService()
+	svc.cfg.Gateway.UpstreamGzipAuto = true
+	base := gzipRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		if req.Header.Get("Content-Encoding") == "gzip" {
+			return &http.Response{StatusCode: 415, Body: io.NopCloser(strings.NewReader("Unsupported Content-Encoding"))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	client := svc.httpClientWithGzip(&http.Client{Transport: base})
+	var wg sync.WaitGroup
+	for range 16 {
+		req := newGzipJSONRequest(t, "api.test", gzipRepeatableJSON())
+		wg.Go(func() {
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Errorf("unexpected status %d", resp.StatusCode)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func newGzipJSONRequest(t *testing.T, host, body string) *http.Request {

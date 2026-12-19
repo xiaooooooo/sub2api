@@ -1235,6 +1235,8 @@ type GatewayConfig struct {
 	// UpstreamGzipRequestHosts: 需要 gzip 压缩上游请求体的主机名白名单（默认空=关闭）。
 	// 仅对可重放的 application/json 请求体生效；用于只接受 gzip 编码的上游（如 opencode.ai）。
 	UpstreamGzipRequestHosts []string `mapstructure:"upstream_gzip_request_hosts"`
+	// 自动尝试压缩所有上游的可重放 JSON。关闭后仅使用上面的白名单。
+	UpstreamGzipAuto bool `mapstructure:"upstream_gzip_auto"`
 
 	// UserMessageQueue: 用户消息串行队列配置
 	// 对 role:"user" 的真实用户消息实施账号级串行化 + RPM 自适应延迟
@@ -2561,6 +2563,7 @@ func setDefaults() {
 
 	// Gateway
 	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
+	viper.SetDefault("gateway.upstream_gzip_auto", false)
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)

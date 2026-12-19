@@ -23,6 +23,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	gocache "github.com/patrickmn/go-cache"
 	"golang.org/x/mod/semver"
 	"golang.org/x/net/http2"
 
@@ -166,6 +167,7 @@ type httpUpstreamService struct {
 	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
+	gzipUnsupported      *gocache.Cache
 }
 
 // NewHTTPUpstream 创建通用 HTTP 上游服务
@@ -178,8 +180,9 @@ type httpUpstreamService struct {
 //   - service.HTTPUpstream 接口实现
 func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
 	return &httpUpstreamService{
-		cfg:     cfg,
-		clients: make(map[string]*upstreamClientEntry),
+		cfg:             cfg,
+		clients:         make(map[string]*upstreamClientEntry),
+		gzipUnsupported: gocache.New(time.Hour, 10*time.Minute),
 	}
 }
 

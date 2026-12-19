@@ -8,6 +8,8 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -29,14 +31,73 @@ type upstreamRequestGzipTransport struct {
 }
 
 func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return t.base.RoundTrip(t.upstream.gzipUpstreamRequestBody(req))
+	out := t.upstream.gzipUpstreamRequestBody(req)
+	resp, err := t.base.RoundTrip(out)
+	if err != nil || out == req || !t.upstream.cfg.Gateway.UpstreamGzipAuto || req.Context().Err() != nil {
+		return resp, err
+	}
+	if !upstreamRejectedGzip(resp) || req.Context().Err() != nil {
+		return resp, nil
+	}
+
+	// Remember only explicit rejections. A transport error can arrive after
+	// generation has started and must never cause a second POST here.
+	t.upstream.gzipUnsupported.SetDefault(gzipOrigin(req), true)
+	plain := req.Clone(req.Context())
+	plain.Body, err = req.GetBody()
+	if err != nil {
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	slog.Info("upstream_request_gzip_fallback", "host", req.URL.Host, "status", resp.StatusCode)
+	return t.base.RoundTrip(plain)
+}
+
+func gzipOrigin(req *http.Request) string {
+	return strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
+}
+
+func upstreamRejectedGzip(resp *http.Response) bool {
+	if resp == nil || resp.Body == nil || (resp.StatusCode != http.StatusUnsupportedMediaType && resp.StatusCode != http.StatusBadRequest) {
+		return false
+	}
+	// RFC 9110 section 12.5.3 distinguishes a rejected content coding from
+	// an unsupported media type by the Accept-Encoding field on a 415.
+	if resp.StatusCode == http.StatusUnsupportedMediaType && len(resp.Header.Values("Accept-Encoding")) > 0 {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return false
+	}
+	body, ok := bufferSmallResponseBody(resp, 8<<10)
+	if !ok {
+		return false
+	}
+	if !gjson.ValidBytes(body) {
+		return explicitGzipRejection(string(body))
+	}
+	for _, key := range []string{"error.code", "code", "error.message", "message", "error", "detail"} {
+		value := gjson.GetBytes(body, key)
+		if value.Type == gjson.String && (strings.EqualFold(value.Str, "unsupported_content_encoding") || explicitGzipRejection(value.Str)) {
+			return true
+		}
+	}
+	return false
+}
+
+func explicitGzipRejection(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	return strings.HasPrefix(message, "unsupported content-encoding") ||
+		strings.HasPrefix(message, "unsupported content encoding") ||
+		strings.HasPrefix(message, "gzip is not supported") ||
+		strings.HasPrefix(message, "content-encoding: gzip is not supported")
 }
 
 // httpClientWithGzip wraps client with a gzip request-body transport when the
-// host allowlist is configured. The transport and its connection pool are
+// host allowlist or automatic mode is configured. The transport and its connection pool are
 // shared with the original client.
 func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Client {
-	if client == nil || s.cfg == nil || len(s.cfg.Gateway.UpstreamGzipRequestHosts) == 0 {
+	if client == nil || s.cfg == nil || (!s.cfg.Gateway.UpstreamGzipAuto && len(s.cfg.Gateway.UpstreamGzipRequestHosts) == 0) {
 		return client
 	}
 	if _, ok := client.Transport.(*upstreamRequestGzipTransport); ok {
@@ -52,7 +113,7 @@ func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Clie
 }
 
 // gzipUpstreamRequestBody returns req unchanged unless it is a replayable JSON
-// body addressed to an allowlisted host and gzip saves at least 10% of the
+// body addressed to an eligible host and gzip saves at least 10% of the
 // bytes. The original body is never consumed on a skip.
 func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.Request {
 	if req == nil || req.URL == nil || req.Body == nil || req.GetBody == nil {
@@ -61,7 +122,11 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	if req.ContentLength < upstreamGzipMinBodyBytes || req.ContentLength > upstreamGzipMaxBodyBytes {
 		return req
 	}
-	if !upstreamGzipHostAllowed(req.URL.Hostname(), s.cfg.Gateway.UpstreamGzipRequestHosts) {
+	if s.cfg.Gateway.UpstreamGzipAuto {
+		if _, skip := s.gzipUnsupported.Get(gzipOrigin(req)); skip {
+			return req
+		}
+	} else if !upstreamGzipHostAllowed(req.URL.Hostname(), s.cfg.Gateway.UpstreamGzipRequestHosts) {
 		return req
 	}
 	if !compressibleUpstreamJSON(req.Header) {
