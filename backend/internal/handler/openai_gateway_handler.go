@@ -425,6 +425,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	setOpenAIClientTransportHTTP(c)
 
 	requestStart := time.Now()
+	c.Set(service.OpenAIHandlerStartKey, requestStart)
 
 	// Get apiKey and user from context (set by ApiKeyAuth middleware)
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
@@ -450,7 +451,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// Read request body
+	bodyReadStart := time.Now()
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
+	service.SetOpsLatencyMs(c, service.OpenAIBodyReadMsKey, time.Since(bodyReadStart).Milliseconds())
 	if err != nil {
 		if handleRequestBodyReadError(c, reqLog, err) {
 			return
@@ -665,7 +668,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
+	userSlotStart := time.Now()
 	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
+	service.SetOpsLatencyMs(c, service.OpenAIUserSlotMsKey, time.Since(userSlotStart).Milliseconds())
 	if !acquired {
 		return
 	}
@@ -780,6 +785,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		selectionStart := time.Now()
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			selectionCtx,
 			apiKey.GroupID,
@@ -794,6 +800,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			!imageIntent,
 			requestPlatform,
 		)
+		service.SetOpsLatencyMs(c, service.OpenAISelectionMsKey, time.Since(selectionStart).Milliseconds())
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
@@ -994,7 +1001,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 
+		accountSlotStart := time.Now()
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		service.SetOpsLatencyMs(c, service.OpenAIAccountSlotMsKey, time.Since(accountSlotStart).Milliseconds())
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
@@ -1226,6 +1235,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						failoverSwitchFields = append(failoverSwitchFields, zap.Int64p("proxy_id", account.ProxyID))
 					}
 					failoverSwitchFields = appendUpstreamRetryAfterField(failoverSwitchFields, failoverErr)
+					h.gatewayService.ReleaseOpenAIFailedBinding(c.Request.Context(), apiKey.GroupID, selection.SessionHashForBinding(sessionHash), account.ID, failoverErr)
 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
@@ -1275,6 +1285,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 func shouldSkipOpenAIAccountFailureReport(c *gin.Context, err error) bool {
 	if err == nil {
 		return false
+	}
+	if service.IsOpsRequestScopedError(c) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if c != nil && c.Writer != nil && c.Writer.Written() && (c.Writer.Status() == http.StatusBadRequest || c.Writer.Status() == http.StatusUnprocessableEntity) {
+		return true
 	}
 	if service.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || service.IsReasoningEffortPolicyDenied(err) {
 		return true
@@ -1873,6 +1889,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						zap.Int("switch_count", switchCount),
 						zap.Int("max_switches", maxAccountSwitches),
 					}, failoverErr)
+					h.gatewayService.ReleaseOpenAIFailedBinding(c.Request.Context(), apiKey.GroupID, selection.SessionHashForBinding(sessionHash), account.ID, failoverErr)
 					reqLog.Warn("openai_messages.upstream_failover_switching", switchFields...)
 					continue
 				}

@@ -304,6 +304,27 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	return isOpenAITransientProcessingError(statusCode, upstreamMsg, upstreamBody)
 }
 
+// Retain the existing retry policy for model/endpoint misses without
+// penalizing unrelated requests to the same account.
+func isOpenAIRequestCompatibilityFailure(failure *UpstreamFailoverError) bool {
+	if failure.IsCredentialFailure() {
+		return false
+	}
+	switch failure.StatusCode {
+	case http.StatusUnauthorized:
+		// Some API-key relays use 401 for a missing model. Only accept an
+		// explicit model code, never a generic authentication message.
+		return strings.EqualFold(strings.TrimSpace(extractUpstreamErrorCode(failure.ResponseBody)), "model_not_found")
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+		switch strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(failure.ResponseBody))) {
+		case "unsupported_endpoint", "unsupported_model", "unsupported_parameter", "invalid_request_error", "context_length_exceeded":
+			return true
+		}
+		return isOpenAICompatibleModelNotFoundBody(failure.ResponseBody)
+	}
+	return false
+}
+
 func isOpenAICompatibleModelNotFound400(respBody []byte) bool {
 	return isOpenAICompatibleModelNotFoundBody(respBody)
 }

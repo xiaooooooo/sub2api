@@ -368,6 +368,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
+	var timing *openAIOutputTiming
+	if reqStream {
+		defer func() { timing.log(ctx, c, account.ID, startTime, true) }()
+	}
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
@@ -383,7 +387,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		upstreamStart := time.Now()
+		if reqStream {
+			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
+		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		timing.response(resp, time.Now())
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
@@ -455,6 +463,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
+			if result != nil {
+				timing.visibleAt, timing.flushedAt, timing.firstTokenMs = result.visibleAt, result.visibleFlushedAt, result.firstTokenMs
+			}
 			if handleErr != nil {
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
@@ -598,6 +609,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		return nil, normalizeErr
 	}
 
+	_, relayID := s.relaySession(c, account, targetURL, body, true)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -714,6 +726,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
+	applyOpenAIRelaySession(req.Header, relayID)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
@@ -1246,11 +1259,12 @@ func collectOpenAIPassthroughTimeoutHeaders(h http.Header) []string {
 }
 
 type openaiStreamingResultPassthrough struct {
-	usage            *OpenAIUsage
-	firstTokenMs     *int
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
+	visibleAt, visibleFlushedAt time.Time
+	usage                       *OpenAIUsage
+	firstTokenMs                *int
+	responseID                  string
+	imageCount                  int
+	imageOutputSizes            []string
 }
 
 type openaiNonStreamingResultPassthrough struct {
@@ -2282,6 +2296,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
+	var visibleAt, visibleFlushedAt time.Time
 	ttftMode := s.openAITTFTMode(ctx)
 	clientDisconnected := false
 	sawDone := false
@@ -2353,6 +2368,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return
 		}
 		flusher.Flush()
+		if !visibleAt.IsZero() && visibleFlushedAt.IsZero() {
+			visibleFlushedAt = time.Now()
+		}
 		flushPending = false
 	}
 	defer flushPendingOutput()
@@ -2409,6 +2427,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
 		return &openaiStreamingResultPassthrough{
+			visibleAt: visibleAt, visibleFlushedAt: visibleFlushedAt,
 			usage:            usage,
 			firstTokenMs:     firstTokenMs,
 			responseID:       responseID,
@@ -2592,6 +2611,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				!sawFailedEvent && !semanticOutputSeen && !clientOutputStarted &&
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
+			}
+			if visibleAt.IsZero() && !suppressCurrentEvent && !clientDisconnected && !failureDelivered && openAIStreamDataStartsVisibleOutput(trimmedData, eventType) {
+				visibleAt = time.Now()
 			}
 			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
 				ms := int(time.Since(startTime).Milliseconds())

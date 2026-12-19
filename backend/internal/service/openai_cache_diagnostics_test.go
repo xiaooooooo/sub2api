@@ -155,7 +155,10 @@ func TestOpenAICacheDiagnosticIsolation(t *testing.T) {
 	require.False(t, h.record(begin(), low))
 	c.Request.Header.Set("Session_id", "one")
 	stale, newer := begin(), begin()
-	newer.current.started = stale.current.started.Add(time.Second)
+	// All three requests start in the same tick. Only the latest may
+	// update the baseline, even if the older stream finishes last.
+	stale.current.started = first.current.started
+	newer.current.started = first.current.started
 	require.True(t, h.record(newer, low))
 	require.False(t, h.record(stale, high))
 	require.Equal(t, 3000, begin().prior.cached)

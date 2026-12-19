@@ -1,0 +1,67 @@
+package service
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+// relaySession prepares the wire body before NewRequest so retries and gzip
+// see exactly the same bytes. Passthrough only normalizes session headers.
+func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, target string, body []byte, passthrough bool) ([]byte, string) {
+	if s == nil || s.cfg == nil || len(s.cfg.Gateway.OpenAIRelaySessionHosts) == 0 || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+		return body, ""
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID <= 0 || c.Request == nil || c.Request.URL == nil || !strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		return body, ""
+	}
+	endpoint, err := url.Parse(target)
+	if err != nil || !isCustomOpenAITierEndpoint(target) || !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
+		return body, ""
+	}
+	for _, host := range s.cfg.Gateway.OpenAIRelaySessionHosts {
+		if strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname()) {
+			return prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, passthrough)
+		}
+	}
+	return body, ""
+}
+
+func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthrough bool) ([]byte, string) {
+	fields, direct, ok := scanOpenAISessionRootFields(body)
+	if !ok || !direct || !shouldAutoInjectPromptCacheKeyForCompat(fields.model.String()) {
+		return body, ""
+	}
+	if seed == "" && fields.promptCacheKey.Type == gjson.String {
+		seed = strings.TrimSpace(fields.promptCacheKey.String())
+	}
+	if seed == "" {
+		seed, _ = deriveOpenAIBodySessionHashes(body, false)
+	}
+	id := isolateOpenAISessionID(apiKeyID, seed)
+	if id == "" || passthrough || fields.promptCacheKey.Exists() {
+		return body, id
+	}
+	updated, err := sjson.SetBytes(body, "prompt_cache_key", id)
+	if err != nil {
+		return body, ""
+	}
+	return updated, id
+}
+
+func applyOpenAIRelaySession(headers http.Header, id string) {
+	if id == "" {
+		return
+	}
+	// A raw client alias may outrank session_id on the next relay.
+	for _, name := range explicitOpenAIHeaderSessionNames {
+		headers.Del(name)
+	}
+	headers.Set("session_id", id)
+	headers.Set("conversation_id", id)
+}

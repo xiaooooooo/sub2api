@@ -59,7 +59,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -345,7 +344,7 @@ func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx contex
 	if gatewayProfitControlGateActive(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID)
 }
 
 // BindStickySessionAfterProfitAdmission records the terminally admitted
@@ -361,18 +360,7 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
-	if !gatewayProfitControlGateActive(ctx) {
-		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
-	}
-	existingAccountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
-	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
-		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
-		return nil
-	}
-	if existingAccountID > 0 && existingAccountID != accountID {
-		return nil
-	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID)
 }
 
 // ---- 可观测性：按分组累计计数 + 采样日志（无逐请求输出） ----

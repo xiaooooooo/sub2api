@@ -196,7 +196,15 @@ type openAIAccountRuntimeStats struct {
 
 type openAIAccountRuntimeStat struct {
 	errorRateEWMABits atomic.Uint64
-	ttftEWMABits      atomic.Uint64
+	ttft              atomic.Pointer[openAITTFTSample]
+}
+
+// A quiet account must be able to re-enter selection after a latency spike.
+const openAITTFTSampleTTL = 5 * time.Minute
+
+type openAITTFTSample struct {
+	ms       float64
+	observed time.Time
 }
 
 func newOpenAIAccountRuntimeStats() *openAIAccountRuntimeStats {
@@ -212,7 +220,6 @@ func (s *openAIAccountRuntimeStats) loadOrCreate(accountID int64) *openAIAccount
 	}
 
 	stat := &openAIAccountRuntimeStat{}
-	stat.ttftEWMABits.Store(math.Float64bits(math.NaN()))
 	actual, loaded := s.accounts.LoadOrStore(accountID, stat)
 	if !loaded {
 		s.accountCount.Add(1)
@@ -250,19 +257,13 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 	updateEWMAAtomic(&stat.errorRateEWMABits, errorSample, alpha)
 
 	if firstTokenMs != nil && *firstTokenMs > 0 {
-		ttft := float64(*firstTokenMs)
-		ttftBits := math.Float64bits(ttft)
 		for {
-			oldBits := stat.ttftEWMABits.Load()
-			oldValue := math.Float64frombits(oldBits)
-			if math.IsNaN(oldValue) {
-				if stat.ttftEWMABits.CompareAndSwap(oldBits, ttftBits) {
-					break
-				}
-				continue
+			old := stat.ttft.Load()
+			sample := &openAITTFTSample{ms: float64(*firstTokenMs), observed: time.Now()}
+			if old != nil && sample.observed.Sub(old.observed) < openAITTFTSampleTTL {
+				sample.ms = alpha*sample.ms + (1-alpha)*old.ms
 			}
-			newValue := alpha*ttft + (1-alpha)*oldValue
-			if stat.ttftEWMABits.CompareAndSwap(oldBits, math.Float64bits(newValue)) {
+			if stat.ttft.CompareAndSwap(old, sample) {
 				break
 			}
 		}
@@ -282,11 +283,11 @@ func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (errorRate float64
 		return 0, 0, false
 	}
 	errorRate = clamp01(math.Float64frombits(stat.errorRateEWMABits.Load()))
-	ttftValue := math.Float64frombits(stat.ttftEWMABits.Load())
-	if math.IsNaN(ttftValue) {
+	sample := stat.ttft.Load()
+	if sample == nil || time.Since(sample.observed) >= openAITTFTSampleTTL {
 		return errorRate, 0, false
 	}
-	return errorRate, ttftValue, true
+	return errorRate, sample.ms, true
 }
 
 func (s *openAIAccountRuntimeStats) size() int {
@@ -529,7 +530,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	accountID := req.StickyAccountID
 	clearBinding := func() {
 		if !req.PreserveStickyBinding {
-			_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+			_ = s.service.deleteOpenAIStickyIfBound(ctx, req.GroupID, sessionHash, accountID)
 		}
 	}
 	if accountID <= 0 {
@@ -560,20 +561,20 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	if compositePoolPlatformDenied(ctx, account.Platform) {
 		return nil, false, nil
 	}
-	if shouldClearStickySession(account, req.RequestedModel) || !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() {
+	if !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() {
 		clearBinding()
 		return nil, false, nil
 	}
-	if !s.isAccountRequestCompatible(ctx, account, req) {
-		return nil, false, nil
-	}
-	if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
-		clearBinding()
+	// A model cooldown or transport mismatch only rules out this turn.
+	if account.GetRateLimitRemainingTimeWithContext(ctx, req.RequestedModel) > 0 || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		return nil, false, nil
 	}
 	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
-	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) {
 		clearBinding()
+		return nil, false, nil
+	}
+	if !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		return nil, false, nil
 	}
 	// Free-tier soft gate: sticky session must not pin an over-quota free OAuth account.
@@ -1345,14 +1346,14 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		}
 		account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
 		if account == nil {
-			if accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
-				_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
+			if !req.PreserveStickyBinding && accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
+				_ = s.service.deleteOpenAIStickyIfBound(ctx, req.GroupID, req.SessionHash, accountID)
 			}
 			continue
 		}
 		if !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) {
-			if accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
-				_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
+			if !req.PreserveStickyBinding && accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
+				_ = s.service.deleteOpenAIStickyIfBound(ctx, req.GroupID, req.SessionHash, accountID)
 			}
 			continue
 		}
@@ -2658,6 +2659,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	if account == nil {
 		return false
 	}
+	if !success && len(observedErr) > 0 && skipOpenAIHealthFailure(observedErr[0]) {
+		return false
+	}
 	accountID := account.ID
 	healthTripped := false
 	if s != nil && s.rateLimitService != nil {
@@ -2682,10 +2686,20 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 // ObserveOpenAIAccountHealthFailure records failures that cannot reach the
 // scheduler-result path, for example after semantic response bytes were sent.
 func (s *OpenAIGatewayService) ObserveOpenAIAccountHealthFailure(ctx context.Context, account *Account, observedErr error) bool {
-	if s == nil || s.rateLimitService == nil || account == nil || observedErr == nil {
+	if s == nil || s.rateLimitService == nil || account == nil || observedErr == nil || skipOpenAIHealthFailure(observedErr) {
 		return false
 	}
 	return s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(ctx, account, observedErr)
+}
+
+func skipOpenAIHealthFailure(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	var failure *UpstreamFailoverError
+	return errors.As(err, &failure) && (!failure.ShouldReportAccountScheduleFailure() ||
+		failure.Scope == GatewayFailureScopeRequest || failure.RequestScopedTransient ||
+		isOpenAIRequestCompatibilityFailure(failure))
 }
 
 func (s *OpenAIGatewayService) RecordOpenAIAccountSwitch() {

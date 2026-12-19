@@ -1232,6 +1232,8 @@ type GatewayConfig struct {
 	// ModelsListCacheTTLSeconds: /v1/models 模型列表短缓存 TTL（秒）
 	ModelsListCacheTTLSeconds int `mapstructure:"models_list_cache_ttl_seconds"`
 
+	// OpenAIRelaySessionHosts limits Responses cache/session adaptation to compatible relay hosts.
+	OpenAIRelaySessionHosts []string `mapstructure:"openai_relay_session_hosts"`
 	// UpstreamGzipRequestHosts: 需要 gzip 压缩上游请求体的主机名白名单（默认空=关闭）。
 	// 仅对可重放的 application/json 请求体生效；用于只接受 gzip 编码的上游（如 opencode.ai）。
 	UpstreamGzipRequestHosts []string `mapstructure:"upstream_gzip_request_hosts"`
@@ -1963,14 +1965,18 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 
 	// []string 无法被 mapstructure 从环境变量字符串直接反序列化，这里显式解析逗号分隔的主机白名单。
-	if raw, ok := os.LookupEnv("GATEWAY_UPSTREAM_GZIP_REQUEST_HOSTS"); ok {
+	for _, key := range []string{"upstream_gzip_request_hosts", "openai_relay_session_hosts"} {
+		raw, ok := os.LookupEnv("GATEWAY_" + strings.ToUpper(key))
+		if !ok {
+			continue
+		}
 		hosts := make([]string, 0, 4)
 		for _, host := range strings.Split(raw, ",") {
 			if host = strings.TrimSpace(host); host != "" {
 				hosts = append(hosts, host)
 			}
 		}
-		viper.Set("gateway.upstream_gzip_request_hosts", hosts)
+		viper.Set("gateway."+key, hosts)
 	}
 
 	// 默认值
@@ -2563,6 +2569,7 @@ func setDefaults() {
 
 	// Gateway
 	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
+	viper.SetDefault("gateway.openai_relay_session_hosts", []string{})
 	viper.SetDefault("gateway.upstream_gzip_auto", false)
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)

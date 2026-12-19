@@ -1146,7 +1146,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
-	var firstDispatch time.Time
+	var timing *openAIOutputTiming
+	if reqStream {
+		defer func() { timing.log(ctx, c, account.ID, startTime, false) }()
+	}
 	for {
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -1157,7 +1160,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		upstreamReq, err := s.buildOpenAIResponsesRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, cacheProbe)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1174,18 +1177,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			proxyURL = account.Proxy.URL()
 		}
 
-		if cacheProbe != nil {
-			cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
-		}
 		// Send request
 		upstreamStart := time.Now()
-		var timing *openAIOutputTiming
-		if reqStream && cacheProbe != nil {
-			if firstDispatch.IsZero() {
-				firstDispatch = upstreamStart
-			}
-			timing = &openAIOutputTiming{dispatch: upstreamStart}
-			upstreamReq = timing.trace(upstreamReq)
+		if reqStream {
+			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
 		}
 		// Snapshot the client-visible byte count before the attempt so the reset
 		// retry below can prove this attempt wrote nothing (keepalive comments are
@@ -1193,6 +1188,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		headersAt := time.Now()
+		timing.response(resp, headersAt)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, headersAt.Sub(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
@@ -1366,6 +1362,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		var imageOutputSizes []string
 		if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
+			if streamResult != nil {
+				timing.visibleAt, timing.flushedAt, timing.firstTokenMs = streamResult.visibleAt, streamResult.visibleFlushedAt, streamResult.firstTokenMs
+			}
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on
@@ -1422,9 +1421,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
-			if timing != nil && !streamResult.visibleFlushedAt.IsZero() {
-				timing.log(ctx, c, cacheProbe, firstDispatch, headersAt, streamResult, len(body))
-			}
 			responseID = strings.TrimSpace(streamResult.responseID)
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
@@ -1546,6 +1542,10 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	return s.buildOpenAIResponsesRequest(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil)
+}
+
+func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, cacheProbe *cacheDiagnostic) (*http.Request, error) {
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {
@@ -1600,6 +1600,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 
+	body, relayID := s.relaySession(c, account, targetURL, body, false)
+	if cacheProbe != nil {
+		cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -1712,6 +1716,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
+	applyOpenAIRelaySession(req.Header, relayID)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body, openCodeSessionHintBody(promptCacheKey))
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，

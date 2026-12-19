@@ -70,6 +70,18 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	return c.rdb.Del(ctx, key).Err()
 }
 
+var deleteStickySessionIfBound = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// A stale selection must not clear a concurrent request's newer binding.
+func (c *gatewayCache) DeleteSessionAccountIDIfBound(ctx context.Context, groupID int64, sessionHash string, accountID int64) error {
+	return deleteStickySessionIfBound.Run(ctx, c.rdb, []string{buildSessionKey(groupID, sessionHash)}, accountID).Err()
+}
+
 // compareAndBindStickySessionScript writes the served account unless another
 // request rebound the key during the forward. ARGV[1] is the account, ARGV[2]
 // the TTL in milliseconds and ARGV[3..] the accounts this request failed over

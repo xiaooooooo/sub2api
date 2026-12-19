@@ -12,45 +12,120 @@ import (
 	"go.uber.org/zap"
 )
 
-// Only instrument streams already selected by the account-scoped cache probe.
-// Transport callbacks may run after RoundTrip returns. Never retain the connection.
+const (
+	OpenAIHandlerStartKey  = "openai_handler_start"
+	OpenAIBodyReadMsKey    = "openai_body_read_ms"
+	OpenAIUserSlotMsKey    = "openai_user_slot_ms"
+	OpenAISelectionMsKey   = "openai_selection_ms"
+	OpenAIAccountSlotMsKey = "openai_account_slot_ms"
+)
+
+// Trace callbacks can outlive RoundTrip. Each attempt gets a fresh trace.
 type openAIOutputTiming struct {
-	dispatch time.Time
-	conn     atomic.Pointer[openAIConnSample]
+	getConn                            atomic.Pointer[time.Time]
+	acquisitions                       atomic.Int32
+	firstDispatch, dispatch, headersAt time.Time
+	conn                               atomic.Pointer[openAIConnSample]
+	requestBytes                       int64
+	status                             int
+	visibleAt, flushedAt               time.Time
+	firstTokenMs                       *int
 }
 
 type openAIConnSample struct {
-	acquired time.Time
-	reused   bool
+	acquired           time.Time
+	reused             bool
+	written, firstByte atomic.Pointer[time.Time]
 }
 
-func (t *openAIOutputTiming) trace(req *http.Request) *http.Request {
-	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		t.conn.Store(&openAIConnSample{acquired: time.Now(), reused: info.Reused})
-	}}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Request, *openAIOutputTiming) {
+	t := &openAIOutputTiming{requestBytes: req.ContentLength, dispatch: time.Now()}
+	t.firstDispatch = t.dispatch
+	if prior != nil {
+		t.firstDispatch = prior.firstDispatch
+	}
+	trace := &httptrace.ClientTrace{
+		GetConn: func(_ string) {
+			now := time.Now()
+			t.getConn.Store(&now)
+			t.acquisitions.Add(1)
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.conn.Store(&openAIConnSample{acquired: time.Now(), reused: info.Reused})
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if sample := t.conn.Load(); sample != nil && info.Err == nil {
+				now := time.Now()
+				sample.written.Store(&now)
+			}
+		},
+		GotFirstResponseByte: func() {
+			if sample := t.conn.Load(); sample != nil {
+				now := time.Now()
+				sample.firstByte.CompareAndSwap(nil, &now)
+			}
+		},
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), t
 }
 
-func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, probe *cacheDiagnostic, firstDispatch, headersAt time.Time, result *openaiStreamingResult, size int) {
-	// Headers include connection acquisition. The content interval includes
-	// gateway parsing. Flush measures server-side completion, not client receipt.
+func (t *openAIOutputTiming) response(resp *http.Response, at time.Time) {
+	if t != nil && resp != nil {
+		t.status, t.headersAt = resp.StatusCode, at
+	}
+}
+
+// auth_ms includes reading the body. routing_ms spans retries. Slot times
+// include admission checks. Flush measures server completion, not receipt.
+func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID int64, start time.Time, passthrough bool) {
+	if t == nil {
+		return
+	}
 	fields := []zap.Field{
-		zap.Int64("account_id", probe.scope.account),
-		zap.Int("request_bytes", size),
+		zap.Int64("account_id", accountID), zap.Bool("passthrough", passthrough),
+		zap.Int64("request_bytes", t.requestBytes), zap.Int("upstream_status", t.status),
 		zap.Int64("auth_ms", c.GetInt64(OpsAuthLatencyMsKey)),
 		zap.Int64("routing_ms", c.GetInt64(OpsRoutingLatencyMsKey)),
-		zap.Int64("prepare_ms", firstDispatch.Sub(probe.current.started).Milliseconds()),
-		zap.Int64("prior_attempts_ms", t.dispatch.Sub(firstDispatch).Milliseconds()),
-		zap.Int64("headers_ms", headersAt.Sub(t.dispatch).Milliseconds()),
-		zap.Int64("headers_to_visible_ms", result.visibleAt.Sub(headersAt).Milliseconds()),
-		zap.Int64("visible_to_flush_ms", result.visibleFlushedAt.Sub(result.visibleAt).Milliseconds()),
-		zap.Int64("forward_to_flush_ms", result.visibleFlushedAt.Sub(probe.current.started).Milliseconds()),
+		zap.Int64("body_read_ms", c.GetInt64(OpenAIBodyReadMsKey)),
+		zap.Int64("user_slot_ms", c.GetInt64(OpenAIUserSlotMsKey)),
+		zap.Int64("selection_ms", c.GetInt64(OpenAISelectionMsKey)),
+		zap.Int64("account_slot_ms", c.GetInt64(OpenAIAccountSlotMsKey)),
+		zap.Int64("prepare_ms", t.firstDispatch.Sub(start).Milliseconds()),
+		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
 	}
+	interval := func(name string, from, to time.Time) {
+		if !from.IsZero() && !to.Before(from) {
+			fields = append(fields, zap.Int64(name, to.Sub(from).Milliseconds()))
+		}
+	}
+	interval("headers_ms", t.dispatch, t.headersAt)
 	if sample := t.conn.Load(); sample != nil {
-		fields = append(fields, zap.Bool("connection_reused", sample.reused), zap.Int64("connection_ms", sample.acquired.Sub(t.dispatch).Milliseconds()))
+		fields = append(fields, zap.Bool("connection_reused", sample.reused))
+		// Includes request preparation by the transport (e.g. gzip) and
+		// previous RoundTrips if the transport retried a rejected encoding.
+		if started := t.getConn.Load(); started != nil {
+			interval("pre_connection_ms", t.dispatch, *started)
+			interval("connection_ms", *started, sample.acquired)
+			fields = append(fields, zap.Int32("connection_attempts", t.acquisitions.Load()))
+		}
+		if written := sample.written.Load(); written != nil {
+			interval("write_request_ms", sample.acquired, *written)
+			if first := sample.firstByte.Load(); first != nil {
+				interval("written_to_first_byte_ms", *written, *first)
+			}
+		}
 	}
-	if result.firstTokenMs != nil {
-		fields = append(fields, zap.Int("first_token_ms", *result.firstTokenMs))
+	if t.firstTokenMs != nil {
+		fields = append(fields, zap.Int("first_token_ms", *t.firstTokenMs))
 	}
+	if t.flushedAt.IsZero() {
+		interval("dispatch_to_end_ms", t.dispatch, time.Now())
+		logger.FromContext(ctx).Info("openai.stream_without_visible_flush", fields...)
+		return
+	}
+	interval("headers_to_visible_ms", t.headersAt, t.visibleAt)
+	interval("visible_to_flush_ms", t.visibleAt, t.flushedAt)
+	interval("forward_to_flush_ms", start, t.flushedAt)
+	interval("handler_to_flush_ms", c.GetTime(OpenAIHandlerStartKey), t.flushedAt)
 	logger.FromContext(ctx).Info("openai.first_visible_output", fields...)
 }

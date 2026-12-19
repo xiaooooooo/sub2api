@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
@@ -49,7 +50,7 @@ func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Respo
 		return resp, nil
 	}
 	_ = resp.Body.Close()
-	slog.Info("upstream_request_gzip_fallback", "host", req.URL.Host, "status", resp.StatusCode)
+	slog.InfoContext(req.Context(), "upstream_request_gzip_fallback", "host", req.URL.Host, "status", resp.StatusCode)
 	return t.base.RoundTrip(plain)
 }
 
@@ -140,6 +141,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	}
 	defer func() { <-upstreamGzipSlots }()
 
+	started := time.Now()
 	body, err := req.GetBody()
 	if err != nil {
 		return req
@@ -182,7 +184,8 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	out.Body = io.NopCloser(bytes.NewReader(buf.Bytes()))
 	_ = req.Body.Close() // the HTTP client will own and close the replacement
 
-	slog.Info("upstream_request_gzip_compressed",
+	slog.InfoContext(req.Context(), "upstream_request_gzip_compressed",
+		"gzip_prepare_ms", time.Since(started).Milliseconds(),
 		"host", req.URL.Host,
 		"raw_bytes", len(raw),
 		"wire_bytes", buf.Len(),

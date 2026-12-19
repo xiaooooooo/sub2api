@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -178,6 +180,45 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 	return nil
 }
 
+// Selections can finish out of order. Only the winner may populate the
+// migration key. Explicit BindStickySession calls retain force-bind semantics.
+func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	if s == nil || s.cache == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return nil
+	}
+	ttl := s.openAIWSSessionStickyTTL()
+	cache, atomicBind := s.cache.(GatewayStickySessionCompareCache)
+	// Preserve eager binding for adapters without conditional writes. The
+	// production Redis adapter always supports atomic binding.
+	if !atomicBind && !gatewayProfitControlGateActive(ctx) {
+		return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
+	}
+	// The legacy fallback can own a session before its primary key exists.
+	legacy := s.openAILegacySessionCacheKey(ctx, sessionHash)
+	if !atomicBind || (legacy != "" && s.openAISessionHashReadOldFallbackEnabled()) {
+		current, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
+		if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+			return err
+		}
+		if current > 0 && current != accountID {
+			return nil
+		}
+	}
+	if !atomicBind {
+		return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
+	}
+	gid := derefGroupID(groupID)
+	bound, err := cache.CompareAndBindSessionAccountID(ctx, gid, s.openAISessionCacheKey(sessionHash), accountID, nil, ttl)
+	if err != nil || !bound || legacy == "" || !s.openAISessionHashDualWriteOldEnabled() {
+		return err
+	}
+	written, err := cache.CompareAndBindSessionAccountID(ctx, gid, legacy, accountID, nil, s.openAIStickyLegacyTTL(ttl))
+	if written {
+		openAIStickyLegacyDualWriteTotal.Add(1)
+	}
+	return err
+}
+
 func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, groupID *int64, sessionHash string, ttl time.Duration) error {
 	if s == nil || s.cache == nil {
 		return nil
@@ -199,7 +240,23 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 	return err
 }
 
-func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string) error {
+type openAIStickyCompareDeleteCache interface {
+	DeleteSessionAccountIDIfBound(context.Context, int64, string, int64) error
+}
+
+// ReleaseOpenAIFailedBinding allows a replacement after a genuine account
+// failure. Incompatible requests and temporary spillovers keep their owner.
+func (s *OpenAIGatewayService) ReleaseOpenAIFailedBinding(ctx context.Context, groupID *int64, sessionHash string, accountID int64, failure *UpstreamFailoverError) {
+	if sessionHash == "" || failure == nil || skipOpenAIHealthFailure(failure) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+		return
+	}
+	if failure.Scope == GatewayFailureScopeAccount || failure.StatusCode == http.StatusUnauthorized ||
+		failure.StatusCode == http.StatusTooManyRequests || failure.StatusCode >= http.StatusInternalServerError {
+		_ = s.deleteOpenAIStickyIfBound(ctx, groupID, sessionHash, accountID)
+	}
+}
+
+func (s *OpenAIGatewayService) deleteOpenAIStickyIfBound(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if s == nil || s.cache == nil {
 		return nil
 	}
@@ -208,14 +265,25 @@ func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context,
 		return nil
 	}
 
-	err := s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), primaryKey)
+	gid := derefGroupID(groupID)
+	remove := func(key string) error {
+		if cache, ok := s.cache.(openAIStickyCompareDeleteCache); ok {
+			return cache.DeleteSessionAccountIDIfBound(ctx, gid, key, accountID)
+		}
+		current, err := s.cache.GetSessionAccountID(ctx, gid, key)
+		if err != nil || current != accountID {
+			return err
+		}
+		return s.cache.DeleteSessionAccountID(ctx, gid, key)
+	}
+	err := remove(primaryKey)
 	if !s.openAISessionHashReadOldFallbackEnabled() && !s.openAISessionHashDualWriteOldEnabled() {
 		return err
 	}
 
 	legacyKey := s.openAILegacySessionCacheKey(ctx, sessionHash)
 	if legacyKey != "" {
-		_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), legacyKey)
+		_ = remove(legacyKey)
 	}
 	return err
 }

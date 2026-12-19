@@ -126,11 +126,13 @@ func (f cacheFingerprint) changes(old cacheFingerprint, historyChanged bool) []s
 }
 
 type cacheDiagnosticHistory struct {
-	mu      sync.Mutex
-	entries map[cacheDiagnosticScope]cacheDiagnosticSample
+	nextSequence uint64
+	mu           sync.Mutex
+	entries      map[cacheDiagnosticScope]cacheDiagnosticSample
 }
 
 type cacheDiagnosticSample struct {
+	sequence          uint64
 	started           time.Time
 	inbound, outbound cacheFingerprint
 	input, cached     int
@@ -160,8 +162,12 @@ func (h *cacheDiagnosticHistory) begin(c *gin.Context, account *Account, body []
 		scope.group = *key.GroupID
 	}
 	d := &cacheDiagnostic{scope: scope}
-	d.current.started = time.Now()
 	h.mu.Lock()
+	// Requests can share a clock tick. Use the snapshot order to distinguish
+	// them even if an earlier stream finishes after a later one.
+	h.nextSequence++
+	d.current.sequence = h.nextSequence
+	d.current.started = time.Now()
 	d.prior = h.entries[scope]
 	h.mu.Unlock()
 	d.current.inbound, d.inChanged = fingerprintCacheRequest(body, d.prior.inbound)
@@ -178,7 +184,7 @@ func (h *cacheDiagnosticHistory) record(d *cacheDiagnostic, usage *OpenAIUsage) 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	latest, found := h.entries[d.scope]
-	if found && !latest.started.Before(d.current.started) {
+	if found && latest.sequence >= d.current.sequence {
 		return false
 	}
 	if !found && len(h.entries) >= 512 {
@@ -191,7 +197,7 @@ func (h *cacheDiagnosticHistory) record(d *cacheDiagnostic, usage *OpenAIUsage) 
 		delete(h.entries, oldest)
 	}
 	h.entries[d.scope] = d.current
-	return found && latest.started.Equal(d.prior.started) && d.current.started.Sub(latest.started) <= 5*time.Minute && latest.cached-d.current.cached >= 5000
+	return found && latest.sequence == d.prior.sequence && d.current.started.Sub(latest.started) <= 5*time.Minute && latest.cached-d.current.cached >= 5000
 }
 
 func (d *cacheDiagnostic) logDrop(ctx context.Context) {

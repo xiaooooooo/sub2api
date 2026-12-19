@@ -124,6 +124,16 @@ func TestLoadDefaultMinOutputTokens(t *testing.T) {
 	require.Equal(t, 128, cfg.Gateway.MinOutputTokens)
 }
 
+func TestLoadOpenAIRelaySessionHosts(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_RELAY_SESSION_HOSTS", " relay.example.com, ,relay2.example.com ")
+	t.Setenv("GATEWAY_UPSTREAM_GZIP_REQUEST_HOSTS", "gzip.example.com")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"relay.example.com", "relay2.example.com"}, cfg.Gateway.OpenAIRelaySessionHosts)
+	require.Equal(t, []string{"gzip.example.com"}, cfg.Gateway.UpstreamGzipRequestHosts)
+}
+
 func TestLoadMinOutputTokensFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_MIN_OUTPUT_TOKENS", "16")
