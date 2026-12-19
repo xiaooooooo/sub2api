@@ -15,7 +15,11 @@ import (
 
 func newGzipTestService(hosts ...string) *httpUpstreamService {
 	cfg := &config.Config{Gateway: config.GatewayConfig{UpstreamGzipRequestHosts: hosts}}
-	return NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	if !ok {
+		panic("unexpected HTTP upstream implementation in gzip test")
+	}
+	return svc
 }
 
 type gzipRoundTripFunc func(*http.Request) (*http.Response, error)
