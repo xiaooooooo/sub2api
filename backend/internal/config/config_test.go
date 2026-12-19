@@ -32,6 +32,29 @@ func stubMemoryLimit(t *testing.T, limit uint64) {
 	t.Cleanup(func() { detectMemoryLimitBytes = original })
 }
 
+func TestLoadOpenAITransportHosts(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_TRANSPORT_HOSTS", "Relay.example.com=http2/2, legacy.example.com=http1, 127.0.0.1=http2/4, ::1=http2")
+	cfg, err := Load()
+	require.NoError(t, err)
+	policies, err := cfg.Gateway.OpenAITransportPolicies()
+	require.NoError(t, err)
+	require.Equal(t, map[string]OpenAITransportPolicy{
+		"relay.example.com":  {HTTP2: true, Shards: 2},
+		"legacy.example.com": {Shards: 1},
+		"127.0.0.1":          {HTTP2: true, Shards: 4},
+		"::1":                {HTTP2: true, Shards: 1},
+	}, policies)
+	for _, invalid := range [][]string{
+		{"*.example.com=http1"}, {"https://relay.example.com=http2"}, {"example.com:443=http2"},
+		{"example.com=http2/3"}, {"example.com"}, {"=http1"}, {"a..b=http2"},
+		{"EXAMPLE.COM=http1", "example.com=http2"}, {strings.Repeat("a", 64) + ".com=http2"},
+	} {
+		cfg.Gateway.OpenAITransportHosts = invalid
+		require.ErrorContains(t, cfg.Validate(), "gateway.openai_transport_hosts", invalid)
+	}
+}
+
 func TestAutoRequestBodyMemoryBudget(t *testing.T) {
 	require.Equal(t, int64(1<<30), autoRequestBodyMemoryBudget(0))
 	require.Equal(t, int64(1<<30), autoRequestBodyMemoryBudget(2<<30))

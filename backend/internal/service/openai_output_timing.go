@@ -2,13 +2,16 @@ package service
 
 import (
 	"context"
+	"hash/maphash"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	gocache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 )
 
@@ -28,6 +31,8 @@ type openAIOutputTiming struct {
 	conn                               atomic.Pointer[openAIConnSample]
 	requestBytes                       int64
 	status                             int
+	protocol                           string
+	shard                              atomic.Int32
 	visibleAt, flushedAt               time.Time
 	firstTokenMs                       *int
 }
@@ -35,7 +40,59 @@ type openAIOutputTiming struct {
 type openAIConnSample struct {
 	acquired           time.Time
 	reused             bool
+	id                 string
+	observedFor        time.Duration
 	written, firstByte atomic.Pointer[time.Time]
+}
+
+type openAITraceKey struct{}
+
+var connectionSeed = maphash.MakeSeed()
+var connectionFirstSeen = gocache.New(time.Hour, 5*time.Minute)
+
+// Record time since first observation, without retaining connections or logging addresses.
+func newOpenAIConnSample(info httptrace.GotConnInfo) *openAIConnSample {
+	sample := &openAIConnSample{acquired: time.Now(), reused: info.Reused}
+	if info.Conn == nil || info.Conn.LocalAddr() == nil || info.Conn.RemoteAddr() == nil {
+		return sample
+	}
+	endpoints := info.Conn.LocalAddr().String() + "|" + info.Conn.RemoteAddr().String()
+	sample.id = strconv.FormatUint(maphash.String(connectionSeed, endpoints), 16)
+	if first, ok := connectionFirstSeen.Get(sample.id); ok && info.Reused {
+		if since := first.(time.Time); since.Before(sample.acquired) {
+			sample.observedFor = sample.acquired.Sub(since)
+		}
+	} else {
+		connectionFirstSeen.SetDefault(sample.id, sample.acquired)
+	}
+	return sample
+}
+
+// Only use complete samples from this attempt with no overlapping response.
+func (sample *openAIConnSample) completedWrite(started time.Time) (time.Duration, bool) {
+	if sample == nil || sample.acquired.Before(started) {
+		return 0, false
+	}
+	written, first := sample.written.Load(), sample.firstByte.Load()
+	if written == nil || first == nil || written.After(*first) || written.Before(sample.acquired) {
+		return 0, false
+	}
+	return written.Sub(sample.acquired), true
+}
+
+// OpenAIShardWrite links a transport selection to the existing stream trace.
+func OpenAIShardWrite(ctx context.Context, shard int, started time.Time) (string, time.Duration) {
+	t, _ := ctx.Value(openAITraceKey{}).(*openAIOutputTiming)
+	if t == nil {
+		return "", 0
+	}
+	t.shard.Store(int32(shard))
+	sample := t.conn.Load()
+	elapsed, ok := sample.completedWrite(started)
+	if !ok {
+		return "", 0
+	}
+	return sample.id, elapsed
 }
 
 func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Request, *openAIOutputTiming) {
@@ -51,7 +108,7 @@ func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Requ
 			t.acquisitions.Add(1)
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
-			t.conn.Store(&openAIConnSample{acquired: time.Now(), reused: info.Reused})
+			t.conn.Store(newOpenAIConnSample(info))
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if sample := t.conn.Load(); sample != nil && info.Err == nil {
@@ -66,22 +123,32 @@ func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Requ
 			}
 		},
 	}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), t
+	ctx := context.WithValue(req.Context(), openAITraceKey{}, t)
+	return req.WithContext(httptrace.WithClientTrace(ctx, trace)), t
 }
 
-// Measure the current upstream attempt, excluding queueing, earlier attempts
-// and the downstream flush. The scheduler ignores non-positive samples.
+// Only the scheduler discounts the current attempt's request write. Keep the
+// full interval if tracing is incomplete or the response overlapped the write.
 func (t *openAIOutputTiming) firstVisibleMs() *int {
 	if t == nil || t.dispatch.IsZero() || t.visibleAt.Before(t.dispatch) {
 		return nil
 	}
-	ms := max(1, int(t.visibleAt.Sub(t.dispatch).Milliseconds()))
+	elapsed := t.visibleAt.Sub(t.dispatch)
+	sample := t.conn.Load()
+	if duration, ok := sample.completedWrite(t.dispatch); ok {
+		written := sample.acquired.Add(duration)
+		if !written.After(t.visibleAt) && (t.headersAt.IsZero() || !written.After(t.headersAt)) {
+			elapsed -= duration
+		}
+	}
+	ms := max(1, int(elapsed.Milliseconds()))
 	return &ms
 }
 
 func (t *openAIOutputTiming) response(resp *http.Response, at time.Time) {
 	if t != nil && resp != nil {
 		t.status, t.headersAt = resp.StatusCode, at
+		t.protocol = resp.Proto
 	}
 }
 
@@ -93,7 +160,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	}
 	fields := []zap.Field{
 		zap.Int64("account_id", accountID), zap.Bool("passthrough", passthrough),
+		zap.Bool("relay_cache_key_injected", c.GetBool(openAIRelayCacheKeyInjected)),
 		zap.Int64("request_bytes", t.requestBytes), zap.Int("upstream_status", t.status),
+		zap.String("upstream_protocol", t.protocol), zap.Int32("upstream_shard", t.shard.Load()),
 		zap.Int64("auth_ms", c.GetInt64(OpsAuthLatencyMsKey)),
 		zap.Int64("routing_ms", c.GetInt64(OpsRoutingLatencyMsKey)),
 		zap.Int64("body_read_ms", c.GetInt64(OpenAIBodyReadMsKey)),
@@ -111,6 +180,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	interval("headers_ms", t.dispatch, t.headersAt)
 	if sample := t.conn.Load(); sample != nil {
 		fields = append(fields, zap.Bool("connection_reused", sample.reused))
+		if sample.id != "" {
+			fields = append(fields, zap.String("connection_id", sample.id), zap.Int64("connection_observed_ms", sample.observedFor.Milliseconds()))
+		}
 		// Includes request preparation by the transport (e.g. gzip) and
 		// previous RoundTrips if the transport retried a rejected encoding.
 		if started := t.getConn.Load(); started != nil {
@@ -127,6 +199,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	}
 	if t.firstTokenMs != nil {
 		fields = append(fields, zap.Int("first_token_ms", *t.firstTokenMs))
+	}
+	if ms := t.firstVisibleMs(); ms != nil {
+		fields = append(fields, zap.Int("scheduling_ttft_ms", *ms))
 	}
 	if t.flushedAt.IsZero() {
 		interval("dispatch_to_end_ms", t.dispatch, time.Now())

@@ -2671,6 +2671,8 @@ func TestOpenAISchedulerSlowStickyFallbackAndRecovery(t *testing.T) {
 	}
 	slow, fast := 20000, 1000
 	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &slow)
+	check(1, nil)
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &slow)
 	check(2, nil)
 	slots.acquireResults[2] = false
 	check(1, nil)
@@ -2680,9 +2682,11 @@ func TestOpenAISchedulerSlowStickyFallbackAndRecovery(t *testing.T) {
 	check(1, nil)
 	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
 	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &fast)
-	check(2, nil)
-	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &fast)
 	check(1, nil)
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &slow)
+	check(1, nil)
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &slow)
+	check(2, nil)
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyEscapeByErrorRate(t *testing.T) {
@@ -3136,6 +3140,7 @@ func TestDefaultOpenAIAccountScheduler_ShouldEscapeStickyAccount_ThresholdBounda
 	stats := newOpenAIAccountRuntimeStats()
 	accountID := int64(21501)
 	ttft := 15000
+	stats.report(accountID, true, &ttft)
 	stats.report(accountID, true, &ttft)
 	stats.report(accountID, false, nil)
 	stats.report(accountID, true, nil)
@@ -3611,10 +3616,11 @@ func TestOpenAIAccountRuntimeStats_ReportAndSnapshot(t *testing.T) {
 	secondTTFT := 200
 	stats.report(1001, false, &secondTTFT)
 
-	errorRate, ttft, hasTTFT := stats.snapshot(1001)
-	require.True(t, hasTTFT)
+	errorRate, sample := stats.snapshot(1001)
+	require.Equal(t, 100.0, sample.previousMs)
+	require.Equal(t, 200.0, sample.lastMs)
 	require.InDelta(t, 0.36, errorRate, 1e-9)
-	require.InDelta(t, 120.0, ttft, 1e-9)
+	require.InDelta(t, 120.0, sample.ms, 1e-9)
 	require.Equal(t, 1, stats.size())
 }
 
@@ -3644,11 +3650,11 @@ func TestOpenAIAccountRuntimeStats_ReportConcurrent(t *testing.T) {
 
 	require.Equal(t, accountCount, stats.size())
 	for accountID := int64(1); accountID <= accountCount; accountID++ {
-		errorRate, ttft, hasTTFT := stats.snapshot(accountID)
+		errorRate, sample := stats.snapshot(accountID)
 		require.GreaterOrEqual(t, errorRate, 0.0)
 		require.LessOrEqual(t, errorRate, 1.0)
-		require.True(t, hasTTFT)
-		require.Greater(t, ttft, 0.0)
+		require.Positive(t, sample.ms)
+		require.Positive(t, sample.previousMs)
 	}
 }
 

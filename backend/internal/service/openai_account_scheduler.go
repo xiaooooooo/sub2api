@@ -203,8 +203,16 @@ type openAIAccountRuntimeStat struct {
 const openAITTFTSampleTTL = 5 * time.Minute
 
 type openAITTFTSample struct {
-	ms       float64
-	observed time.Time
+	ms         float64
+	lastMs     float64
+	previousMs float64
+	observed   time.Time
+}
+
+// Keep scoring by EWMA, but require two consecutive slow samples before
+// bypassing a sticky account or moving it into the fallback pool.
+func (s openAITTFTSample) slow(cfg openAIStickyEscapeConfig) bool {
+	return cfg.enabled && s.ms > cfg.ttftMs && s.lastMs > cfg.ttftMs && s.previousMs > cfg.ttftMs
 }
 
 func newOpenAIAccountRuntimeStats() *openAIAccountRuntimeStats {
@@ -257,10 +265,12 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 	updateEWMAAtomic(&stat.errorRateEWMABits, errorSample, alpha)
 
 	if firstTokenMs != nil && *firstTokenMs > 0 {
+		ms := float64(*firstTokenMs)
 		for {
 			old := stat.ttft.Load()
-			sample := &openAITTFTSample{ms: float64(*firstTokenMs), observed: time.Now()}
+			sample := &openAITTFTSample{ms: ms, lastMs: ms, observed: time.Now()}
 			if old != nil && sample.observed.Sub(old.observed) < openAITTFTSampleTTL {
+				sample.previousMs = old.lastMs
 				sample.ms = alpha*sample.ms + (1-alpha)*old.ms
 			}
 			if stat.ttft.CompareAndSwap(old, sample) {
@@ -270,24 +280,24 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 	}
 }
 
-func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (errorRate float64, ttft float64, hasTTFT bool) {
+func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (float64, openAITTFTSample) {
 	if s == nil || accountID <= 0 {
-		return 0, 0, false
+		return 0, openAITTFTSample{}
 	}
 	value, ok := s.accounts.Load(accountID)
 	if !ok {
-		return 0, 0, false
+		return 0, openAITTFTSample{}
 	}
 	stat, _ := value.(*openAIAccountRuntimeStat)
 	if stat == nil {
-		return 0, 0, false
+		return 0, openAITTFTSample{}
 	}
-	errorRate = clamp01(math.Float64frombits(stat.errorRateEWMABits.Load()))
+	errorRate := clamp01(math.Float64frombits(stat.errorRateEWMABits.Load()))
 	sample := stat.ttft.Load()
 	if sample == nil || time.Since(sample.observed) >= openAITTFTSampleTTL {
-		return errorRate, 0, false
+		return errorRate, openAITTFTSample{}
 	}
-	return errorRate, sample.ms, true
+	return errorRate, *sample
 }
 
 func (s *openAIAccountRuntimeStats) size() int {
@@ -494,8 +504,8 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	} else if req.StickyAccountID > 0 && !req.DisableStickyEscape {
 		// A weighted session can also spill over while its account is slow.
 		cfg := s.service.openAIStickyEscapeConfig()
-		_, ttft, known := s.stats.snapshot(req.StickyAccountID)
-		if cfg.enabled && known && ttft > cfg.ttftMs {
+		_, sample := s.stats.snapshot(req.StickyAccountID)
+		if sample.slow(cfg) {
 			req.PreserveStickyBinding = true
 		}
 	}
@@ -637,12 +647,12 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	if s.service.concurrencyService != nil {
 		if escapeCfg.enabled && !req.DisableStickyEscape && acquireErr == nil && result != nil && !result.Acquired {
-			errorRate, ttft, _ := s.stats.snapshot(accountID)
+			errorRate, sample := s.stats.snapshot(accountID)
 			slog.Info("sticky_escape_triggered",
 				"account_id", accountID,
 				"reason", "concurrency_full",
 				"error_rate", errorRate,
-				"ttft", ttft,
+				"ttft", sample.ms,
 			)
 			return nil, true, nil
 		}
@@ -700,8 +710,9 @@ func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int6
 	if !cfg.enabled || s == nil || s.stats == nil || accountID <= 0 {
 		return "", 0, 0, false
 	}
-	errorRate, ttft, hasTTFT := s.stats.snapshot(accountID)
-	if hasTTFT && ttft > cfg.ttftMs {
+	errorRate, sample := s.stats.snapshot(accountID)
+	ttft = sample.ms
+	if sample.slow(cfg) {
 		return "ttft", errorRate, ttft, true
 	}
 	if errorRate > cfg.errorRate {
@@ -719,6 +730,7 @@ type openAIAccountCandidateScore struct {
 	errorRate float64
 	ttft      float64
 	hasTTFT   bool
+	slowTTFT  bool
 }
 
 type openAIAccountCandidateHeap []openAIAccountCandidateScore
@@ -920,23 +932,22 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 	loadMap map[int64]*AccountLoadInfo,
 ) openAIAccountLoadPlan {
 	allCandidates := make([]openAIAccountCandidateScore, 0, len(filtered))
+	escapeCfg := s.service.openAIStickyEscapeConfig()
 	for _, account := range filtered {
 		loadInfo, loadKnown := loadMap[account.ID]
 		if !loadKnown || loadInfo == nil {
 			loadInfo = &AccountLoadInfo{AccountID: account.ID}
 			loadKnown = false
 		}
-		errorRate, ttft, hasTTFT := 0.0, 0.0, false
-		if s.stats != nil {
-			errorRate, ttft, hasTTFT = s.stats.snapshot(account.ID)
-		}
+		errorRate, sample := s.stats.snapshot(account.ID)
 		allCandidates = append(allCandidates, openAIAccountCandidateScore{
 			account:   account,
 			loadInfo:  loadInfo,
 			loadKnown: loadKnown,
 			errorRate: errorRate,
-			ttft:      ttft,
-			hasTTFT:   hasTTFT,
+			ttft:      sample.ms,
+			hasTTFT:   sample.ms > 0,
+			slowTTFT:  sample.slow(escapeCfg),
 		})
 	}
 
@@ -1164,14 +1175,13 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 
 	// Split before top-K and sticky weighting so neither can immediately
 	// reselect a slow account. Keep it available for capacity fallback.
-	cfg := s.service.openAIStickyEscapeConfig()
 	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
-		if !cfg.enabled || req.DisableStickyEscape || len(pool) < 2 {
+		if req.DisableStickyEscape || len(pool) < 2 {
 			return rankPool(pool)
 		}
 		slowCount := 0
 		for _, candidate := range pool {
-			if candidate.hasTTFT && candidate.ttft > cfg.ttftMs {
+			if candidate.slowTTFT {
 				slowCount++
 			}
 		}
@@ -1181,7 +1191,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 		normal := make([]openAIAccountCandidateScore, 0, len(pool)-slowCount)
 		slow := make([]openAIAccountCandidateScore, 0, slowCount)
 		for _, candidate := range pool {
-			if candidate.hasTTFT && candidate.ttft > cfg.ttftMs {
+			if candidate.slowTTFT {
 				slow = append(slow, candidate)
 			} else {
 				normal = append(normal, candidate)

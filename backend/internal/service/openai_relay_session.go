@@ -10,9 +10,15 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const openAIRelayCacheKeyInjected = "openai_relay_cache_key_injected"
+
 // relaySession prepares the wire body before NewRequest so retries and gzip
 // see exactly the same bytes. Passthrough only normalizes session headers.
 func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, target string, body []byte, passthrough bool) ([]byte, string) {
+	// A retry on a different host shares the same Gin context.
+	if c != nil {
+		c.Set(openAIRelayCacheKeyInjected, false)
+	}
 	if s == nil || s.cfg == nil || len(s.cfg.Gateway.OpenAIRelaySessionHosts) == 0 || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
 		return body, ""
 	}
@@ -26,16 +32,18 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	}
 	for _, host := range s.cfg.Gateway.OpenAIRelaySessionHosts {
 		if strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname()) {
-			return prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, passthrough)
+			updated, id, injected := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, passthrough)
+			c.Set(openAIRelayCacheKeyInjected, injected)
+			return updated, id
 		}
 	}
 	return body, ""
 }
 
-func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthrough bool) ([]byte, string) {
+func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthrough bool) (wire []byte, id string, injected bool) {
 	fields, direct, ok := scanOpenAISessionRootFields(body)
 	if !ok || !direct || !shouldAutoInjectPromptCacheKeyForCompat(fields.model.String()) {
-		return body, ""
+		return body, "", false
 	}
 	if seed == "" && fields.promptCacheKey.Type == gjson.String {
 		seed = strings.TrimSpace(fields.promptCacheKey.String())
@@ -43,15 +51,15 @@ func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthr
 	if seed == "" {
 		seed, _ = deriveOpenAIBodySessionHashes(body, false)
 	}
-	id := isolateOpenAISessionID(apiKeyID, seed)
+	id = isolateOpenAISessionID(apiKeyID, seed)
 	if id == "" || passthrough || fields.promptCacheKey.Exists() {
-		return body, id
+		return body, id, false
 	}
 	updated, err := sjson.SetBytes(body, "prompt_cache_key", id)
 	if err != nil {
-		return body, ""
+		return body, "", false
 	}
-	return updated, id
+	return updated, id, true
 }
 
 func applyOpenAIRelaySession(headers http.Header, id string) {

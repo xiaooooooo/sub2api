@@ -52,8 +52,10 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 	}
 	_, wire := build(1, body, false)
 	require.Equal(t, body, wire)
+	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"EXAMPLE.COM"}
 	hdr, wire := build(1, body, false)
+	require.True(t, c.GetBool(openAIRelayCacheKeyInjected))
 	id := gjson.GetBytes(wire, "prompt_cache_key").String()
 	require.NotEmpty(t, id)
 	require.NotEqual(t, "same-client-id", id)
@@ -67,10 +69,15 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 	explicit := []byte(`{"model":"gpt-5.4","prompt_cache_key":"client-key","input":"first"}`)
 	_, wire = build(1, explicit, false)
 	require.Equal(t, explicit, wire)
+	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	hdr, wire = build(1, body, true)
+	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	require.Equal(t, body, wire)
 	require.Equal(t, id, hdr.Get("session_id"))
+	build(1, body, false)
+	require.True(t, c.GetBool(openAIRelayCacheKeyInjected))
 	_, wire = build(0, body, false)
+	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	require.Equal(t, body, wire)
 	c.Request.URL.Path = "/v1/responses/compact"
 	_, wire = build(1, body, false)
@@ -80,13 +87,13 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 func TestOpenAIRelaySessionPrefix(t *testing.T) {
 	first := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"}]}`)
 	later := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}`)
-	_, a := prepareOpenAIRelaySession(10, "", first, false)
-	_, b := prepareOpenAIRelaySession(10, "", later, false)
+	_, a, _ := prepareOpenAIRelaySession(10, "", first, false)
+	_, b, _ := prepareOpenAIRelaySession(10, "", later, false)
 	require.NotEmpty(t, a)
 	require.Equal(t, a, b)
-	_, other := prepareOpenAIRelaySession(11, "", later, false)
+	_, other, _ := prepareOpenAIRelaySession(11, "", later, false)
 	require.NotEqual(t, a, other)
-	_, unsupported := prepareOpenAIRelaySession(10, "thread", []byte(`{"model":"gpt-4o"}`), false)
+	_, unsupported, _ := prepareOpenAIRelaySession(10, "thread", []byte(`{"model":"gpt-4o"}`), false)
 	require.Empty(t, unsupported)
 }
 
@@ -103,6 +110,8 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		data := ": heartbeat\n\n" + `data: {"type":"response.output_text.delta","delta":"private"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n"
 		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))}}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"example.com"}
+		c.Request.Header.Set("session-id", "same-client-id")
 		result, err := svc.Forward(ctx, c, account, []byte(`{"model":"gpt-5.4","input":"test","stream":true}`))
 		require.NoError(t, err)
 		require.NotNil(t, result.firstVisibleMs)
@@ -112,6 +121,8 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
 		require.Equal(t, pass, fields["passthrough"])
+		require.Equal(t, !pass, fields["relay_cache_key_injected"])
+		require.Equal(t, int64(*result.SchedulingTTFTMs()), fields["scheduling_ttft_ms"])
 		require.Equal(t, int64(37), fields["account_slot_ms"])
 		require.Contains(t, fields, "visible_to_flush_ms")
 		require.NotContains(t, fields, "connection_reused")
@@ -136,6 +147,81 @@ func TestOpenAIOutputTimingSchedulingTTFT(t *testing.T) {
 		require.Same(t, result.FirstTokenMs, result.SchedulingTTFTMs())
 	}
 	require.Nil(t, (&OpenAIForwardResult{}).SchedulingTTFTMs())
+}
+
+func TestOpenAIOutputTimingWriteDiscount(t *testing.T) {
+	for _, tc := range []struct {
+		name                                    string
+		acquired, written, first, visible, want int
+	}{
+		{"reused connection", 34, 9654, 12608, 13134, 3514},
+		{"slow upload", 200, 20200, 22800, 23000, 3000},
+		{"slow upstream", 200, 300, 20500, 21000, 20900},
+		{"early response", 100, 12000, 9000, 16000, 16000},
+		{"missing write", 100, 0, 14000, 16000, 16000},
+		{"missing first byte", 100, 12000, 0, 16000, 16000},
+		{"before dispatch", -100, 12000, 14000, 16000, 16000},
+		{"before acquisition", 500, 100, 14000, 16000, 16000},
+		{"after output", 100, 17000, 0, 16000, 16000},
+		{"minimum sample", 0, 100, 100, 100, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatch := time.Now()
+			at := func(ms int) time.Time { return dispatch.Add(time.Duration(ms) * time.Millisecond) }
+			timing := &openAIOutputTiming{dispatch: dispatch, visibleAt: at(tc.visible)}
+			sample := &openAIConnSample{acquired: at(tc.acquired)}
+			if tc.written > 0 {
+				written := at(tc.written)
+				sample.written.Store(&written)
+			}
+			if tc.first > 0 {
+				first := at(tc.first)
+				sample.firstByte.Store(&first)
+			}
+			timing.conn.Store(sample)
+			result := &OpenAIForwardResult{FirstTokenMs: &tc.visible, firstVisibleMs: timing.firstVisibleMs()}
+			require.Equal(t, tc.want, *result.SchedulingTTFTMs())
+			require.Equal(t, tc.visible, *result.FirstTokenMs)
+		})
+	}
+}
+
+func TestOpenAIOutputTimingShardTrace(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	var previous string
+	for i := range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader("request"))
+		require.NoError(t, err)
+		req, timing := traceOpenAIOutput(req, nil)
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		timing.response(resp, time.Now())
+		require.NoError(t, resp.Body.Close())
+		id, elapsed := OpenAIShardWrite(req.Context(), 2, timing.dispatch)
+		require.Regexp(t, "^[0-9a-f]+$", id)
+		require.GreaterOrEqual(t, elapsed, time.Duration(0))
+		if i > 0 {
+			require.Equal(t, previous, id)
+		}
+		previous = id
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		core, logs := observer.New(zap.InfoLevel)
+		timing.log(logger.IntoContext(t.Context(), zap.New(core)), c, 42, timing.dispatch, false)
+		fields := logs.All()[0].ContextMap()
+		require.Equal(t, id, fields["connection_id"])
+		require.Equal(t, i > 0, fields["connection_reused"])
+		require.Contains(t, fields, "connection_observed_ms")
+		require.Equal(t, "HTTP/2.0", fields["upstream_protocol"])
+		require.Equal(t, int32(2), fields["upstream_shard"])
+		stale, _ := OpenAIShardWrite(req.Context(), 1, timing.headersAt.Add(time.Second))
+		require.Empty(t, stale)
+	}
 }
 
 func TestOpenAIOutputTimingTrace(t *testing.T) {
@@ -167,14 +253,14 @@ func TestOpenAITTFTExpiresIndependently(t *testing.T) {
 	slow, fast := 65000, 850
 	stats.report(178, false, &slow)
 	stat := stats.loadOrCreate(178)
-	stat.ttft.Store(&openAITTFTSample{observed: time.Now().Add(-openAITTFTSampleTTL), ms: float64(slow)})
-	rate, _, ok := stats.snapshot(178)
-	require.False(t, ok)
+	stat.ttft.Store(&openAITTFTSample{observed: time.Now().Add(-openAITTFTSampleTTL), ms: float64(slow), lastMs: float64(slow)})
+	rate, sample := stats.snapshot(178)
+	require.Zero(t, sample.ms)
 	require.Positive(t, rate)
 	stats.report(178, true, &fast)
-	_, ms, ok := stats.snapshot(178)
-	require.True(t, ok)
-	require.Equal(t, float64(fast), ms)
+	_, sample = stats.snapshot(178)
+	require.Zero(t, sample.previousMs)
+	require.Equal(t, float64(fast), sample.ms)
 }
 
 type conditionalOpenAICache struct {

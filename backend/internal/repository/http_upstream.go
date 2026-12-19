@@ -167,6 +167,7 @@ type httpUpstreamService struct {
 	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
+	openAIHosts          map[string]config.OpenAITransportPolicy
 	gzipUnsupported      *gocache.Cache
 }
 
@@ -179,7 +180,13 @@ type httpUpstreamService struct {
 // 返回:
 //   - service.HTTPUpstream 接口实现
 func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
+	var hosts map[string]config.OpenAITransportPolicy
+	if cfg != nil {
+		// Config.Validate rejects malformed rules before startup.
+		hosts, _ = cfg.Gateway.OpenAITransportPolicies()
+	}
 	return &httpUpstreamService{
+		openAIHosts:     hosts,
 		cfg:             cfg,
 		clients:         make(map[string]*upstreamClientEntry),
 		gzipUnsupported: gocache.New(time.Hour, 10*time.Minute),
@@ -203,17 +210,17 @@ func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
 //   - 调用方必须关闭 resp.Body，否则会导致 inFlight 计数泄漏
 //   - inFlight > 0 的客户端不会被淘汰，确保活跃请求不被中断
 func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("request url is nil")
+	}
 	applyGrokCLIProxyHeaders(req)
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
 	}
-	profile := service.HTTPUpstreamProfileDefault
-	if req != nil {
-		profile = service.HTTPUpstreamProfileFromContext(req.Context())
-	}
+	profile := service.HTTPUpstreamProfileFromContext(req.Context())
 
 	// 获取或创建对应的客户端，并标记请求占用
-	entry, err := s.acquireClientWithProfile(proxyURL, accountID, accountConcurrency, profile)
+	entry, err := s.getClientEntryForURL(proxyURL, accountID, accountConcurrency, profile, true, true, req.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -728,6 +735,10 @@ func (s *httpUpstreamService) getOrCreateClient(proxyURL string, accountID int64
 // markInFlight=true 时会标记进行中请求，用于请求路径防止被淘汰
 // enforceLimit=true 时会限制客户端数量，超限且无法淘汰时返回错误
 func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool) (*upstreamClientEntry, error) {
+	return s.getClientEntryForURL(proxyURL, accountID, accountConcurrency, profile, markInFlight, enforceLimit, nil)
+}
+
+func (s *httpUpstreamService) getClientEntryForURL(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool, target *url.URL) (*upstreamClientEntry, error) {
 	// 获取隔离模式
 	isolation := s.getIsolationMode()
 	// 标准化代理 URL 并解析
@@ -736,11 +747,23 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 		return nil, err
 	}
 	// 根据请求 profile（例如 OpenAI）选择协议模式
-	protocolMode := s.resolveProtocolMode(profile, proxyKey, parsedProxy)
+	var origin string
+	var policy config.OpenAITransportPolicy
+	if profile == service.HTTPUpstreamProfileOpenAI && len(s.openAIHosts) > 0 && target != nil {
+		policy = s.openAIHosts[strings.ToLower(target.Hostname())]
+		if policy.Shards > 0 {
+			origin = strings.ToLower(target.Scheme + "://" + target.Host)
+			policy.HTTP2 = policy.HTTP2 && strings.EqualFold(target.Scheme, "https")
+		}
+	}
+	protocolMode := s.resolveHostProtocol(profile, proxyKey, parsedProxy, policy)
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, profile)
 	// 构建缓存键（根据隔离策略不同）
 	cacheKey := buildCacheKey(isolation, proxyKey, accountID, protocolMode)
+	if origin != "" {
+		cacheKey += "|origin:" + origin
+	}
 	// 构建连接池配置键（用于检测配置变更）
 	poolKey := buildPoolKey(settings, protocolMode)
 
@@ -785,7 +808,12 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	}
 
 	// 缓存未命中或需要重建，创建新客户端
-	transport, err := buildUpstreamTransport(settings, parsedProxy, protocolMode)
+	var transport http.RoundTripper
+	if origin == "" {
+		transport, err = buildUpstreamTransport(settings, parsedProxy, protocolMode)
+	} else {
+		transport, err = newOpenAITransportPool(settings, parsedProxy, protocolMode, policy.Shards, origin)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build transport: %w", err)
@@ -1075,6 +1103,10 @@ func (s *httpUpstreamService) resolveOpenAIHTTP2Settings() openAIHTTP2Settings {
 }
 
 func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL) string {
+	return s.resolveHostProtocol(profile, proxyKey, parsedProxy, config.OpenAITransportPolicy{})
+}
+
+func (s *httpUpstreamService) resolveHostProtocol(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL, policy config.OpenAITransportPolicy) string {
 	if profile == service.HTTPUpstreamProfileLongStream {
 		return upstreamProtocolModeLongStreamH2
 	}
@@ -1085,6 +1117,9 @@ func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamPr
 		return upstreamProtocolModeDefault
 	}
 	settings := s.resolveOpenAIHTTP2Settings()
+	if policy.Shards > 0 {
+		settings.enabled = policy.HTTP2
+	}
 	if !settings.enabled {
 		return upstreamProtocolModeOpenAIH1
 	}
@@ -1190,7 +1225,7 @@ func (s *httpUpstreamService) recordOpenAIHTTP2Failure(profile service.HTTPUpstr
 		return
 	}
 	settings := s.resolveOpenAIHTTP2Settings()
-	if !settings.enabled || !settings.allowProxyFallbackToHTTP1 {
+	if !settings.allowProxyFallbackToHTTP1 {
 		return
 	}
 	if !isHTTPProxyKey(proxyKey) || !isOpenAIHTTP2CompatibilityError(err) {
