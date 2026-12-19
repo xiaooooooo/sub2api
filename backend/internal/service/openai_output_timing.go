@@ -59,7 +59,7 @@ func newOpenAIConnSample(info httptrace.GotConnInfo) *openAIConnSample {
 	endpoints := info.Conn.LocalAddr().String() + "|" + info.Conn.RemoteAddr().String()
 	sample.id = strconv.FormatUint(maphash.String(connectionSeed, endpoints), 16)
 	if first, ok := connectionFirstSeen.Get(sample.id); ok && info.Reused {
-		if since := first.(time.Time); since.Before(sample.acquired) {
+		if since, valid := first.(time.Time); valid && since.Before(sample.acquired) {
 			sample.observedFor = sample.acquired.Sub(since)
 		}
 	} else {

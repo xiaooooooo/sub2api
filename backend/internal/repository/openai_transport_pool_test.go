@@ -27,10 +27,12 @@ func testOpenAITransport(t *testing.T, srv *httptest.Server, mode string) (*open
 	cfg.Gateway.ConnectionPoolIsolation = config.ConnectionPoolIsolationAccountProxy
 	cfg.Gateway.OpenAIHTTP2.Enabled = mode == "http1" // Host overrides both global modes.
 	cfg.Gateway.OpenAITransportHosts = []string{target.Hostname() + "=" + mode}
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(t, ok)
 	entry, err := svc.getClientEntryForURL("", 1, 5, service.HTTPUpstreamProfileOpenAI, false, false, target)
 	require.NoError(t, err)
-	pool := entry.client.Transport.(*openAITransportPool)
+	pool, ok := entry.client.Transport.(*openAITransportPool)
+	require.True(t, ok)
 	t.Cleanup(pool.CloseIdleConnections)
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
@@ -103,7 +105,8 @@ func TestOpenAITransportHostAndProxy(t *testing.T) {
 	cfg.Gateway.OpenAIHTTP2.AllowProxyFallbackToHTTP1 = true
 	cfg.Gateway.OpenAIHTTP2.FallbackErrorThreshold = 1
 	cfg.Gateway.ConnectionPoolIsolation = config.ConnectionPoolIsolationAccountProxy
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(t, ok)
 	proxy := "http://proxy.local:8080"
 	get := func(host string, profile service.HTTPUpstreamProfile) *upstreamClientEntry {
 		target := &url.URL{Scheme: "https", Host: host}
@@ -116,12 +119,16 @@ func TestOpenAITransportHostAndProxy(t *testing.T) {
 	require.IsType(t, &http.Transport{}, get("relay.test", service.HTTPUpstreamProfileDefault).client.Transport)
 	entry := get("RELAY.test", profile)
 	require.Equal(t, upstreamProtocolModeOpenAIH2, entry.protocolMode)
-	require.Len(t, entry.client.Transport.(*openAITransportPool).shards, 2)
+	pool, ok := entry.client.Transport.(*openAITransportPool)
+	require.True(t, ok)
+	require.Len(t, pool.shards, 2)
 	require.NotSame(t, entry, get("relay.test:8443", profile))
 	svc.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, errors.New("http2: protocol error"))
 	fallback := get("relay.test", profile)
 	require.Equal(t, upstreamProtocolModeOpenAIH1Fallback, fallback.protocolMode)
-	require.Len(t, fallback.client.Transport.(*openAITransportPool).shards, 1)
+	fallbackPool, ok := fallback.client.Transport.(*openAITransportPool)
+	require.True(t, ok)
+	require.Len(t, fallbackPool.shards, 1)
 }
 
 func TestOpenAITransportConcurrentCooldown(t *testing.T) {
@@ -175,7 +182,8 @@ func TestOpenAITransportSlowWriteDuringStream(t *testing.T) {
 	defer release()
 	pool, entry, send := testOpenAITransport(t, srv, "http2/2")
 	resp := send()
-	defer resp.Body.Close()
+	closeBody := sync.OnceFunc(func() { require.NoError(t, resp.Body.Close()) })
+	defer closeBody()
 	first := make([]byte, len("data: first\n\n"))
 	_, err := io.ReadFull(resp.Body, first)
 	require.NoError(t, err)
@@ -208,7 +216,7 @@ func TestOpenAITransportSlowWriteDuringStream(t *testing.T) {
 	tail, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, "data: [DONE]\n\n", string(tail))
-	require.NoError(t, resp.Body.Close())
+	closeBody()
 	require.Zero(t, atomic.LoadInt64(&entry.inFlight))
 	require.Equal(t, int32(1), requests.Load())
 }
