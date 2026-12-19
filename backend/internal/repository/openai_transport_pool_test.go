@@ -172,7 +172,10 @@ func TestOpenAITransportSlowWriteDuringStream(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: first\n\n")
-		w.(http.Flusher).Flush()
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("flush first SSE event: %v", err)
+			return
+		}
 		<-finish
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
