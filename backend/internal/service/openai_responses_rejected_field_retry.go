@@ -21,7 +21,7 @@ var (
 	openAIResponsesRejectedStatusParamPattern     = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
 	openAIResponsesRejectedContentParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
 	openAIResponsesRejectedCacheParamPattern      = regexp.MustCompile(`(?i)^input\[(\d+)\]\.prompt_cache_breakpoint$`)
-	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|input\[\d+\]\.(?:namespace|status))(?:["']|\b)`)
+	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(prompt_cache_key|max_output_tokens|truncation|input\[\d+\]\.(?:namespace|status))(?:["']|\b)`)
 	openAIResponsesInvalidTypeMessageParamPattern = regexp.MustCompile(`(?i)invalid[ _-]+type\s+for\s+["']?(input\[\d+\]\.content)(?:["']|\b)[^\n]*\b(?:got|received)\s+null\b`)
 	openAIResponsesMaxZeroContentMessagePattern   = regexp.MustCompile(`(?i)invalid\s+["']?(input\[\d+\]\.content)["']?\s*:\s*array too long\.[^\n]*maximum length 0\b`)
 	openAIResponsesCacheModelRejectionPattern     = regexp.MustCompile(`(?i)["']?(prompt_cache_breakpoint|input\[\d+\]\.prompt_cache_breakpoint)["']?\s+is\s+not\s+supported\s+on\s+this\s+model\b`)
@@ -93,17 +93,40 @@ func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
 	if _, seen := s.seenBodyHashes[bodyHash]; seen {
 		return false
 	}
-	s.budget.mu.Lock()
-	defer s.budget.mu.Unlock()
-	if s.budget.attempts >= maxOpenAIResponsesRejectedFieldRetries {
+	if !s.budget.take() {
 		return false
 	}
 	if s.seenBodyHashes == nil {
 		s.seenBodyHashes = make(map[[sha256.Size]byte]struct{}, maxOpenAIResponsesRejectedFieldRetries+1)
 	}
 	s.seenBodyHashes[bodyHash] = struct{}{}
-	s.budget.attempts++
 	return true
+}
+
+func (b *openAIResponsesRejectedFieldRetryBudget) take() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.attempts >= maxOpenAIResponsesRejectedFieldRetries {
+		return false
+	}
+	b.attempts++
+	return true
+}
+
+func rejectedRelayCacheKey(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(body)))
+	message := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String())
+	if param != "" && param != "prompt_cache_key" {
+		return false
+	}
+	if named := openAIResponsesRejectedParamFromMessage(message); named != "" {
+		return named == "prompt_cache_key"
+	}
+	return param == "prompt_cache_key" && (code == "unsupported_parameter" || code == "unknown_parameter")
 }
 
 func (s *openAIResponsesRejectedFieldRetryState) remember(body []byte) {

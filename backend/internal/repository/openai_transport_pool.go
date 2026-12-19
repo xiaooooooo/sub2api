@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	slowOpenAIWrite     = 5 * time.Second
-	slowOpenAIWindow    = time.Minute
-	openAIShardCooldown = 30 * time.Second
+	slowOpenAIWrite          = 5 * time.Second
+	slowOpenAIWindow         = time.Minute
+	openAIShardCooldown      = 30 * time.Second
+	maxSlowOpenAIConnections = 256
 )
 
 // One pool belongs to one configured origin within the existing account/proxy
@@ -28,10 +29,9 @@ type openAITransportPool struct {
 }
 
 type openAITransportShard struct {
-	transport *http.Transport
-	slowConn  string
-	slowAt    time.Time
-	coolUntil time.Time
+	transport  *http.Transport
+	slowWrites map[string]time.Time
+	coolUntil  time.Time
 }
 
 func newOpenAITransportPool(settings poolSettings, proxy *url.URL, mode string, count int, origin string) (*openAITransportPool, error) {
@@ -91,14 +91,13 @@ func (p *openAITransportPool) pick(now time.Time) (int, *http.Transport) {
 }
 
 func (p *openAITransportPool) RoundTrip(req *http.Request) (*http.Response, error) {
-	started := time.Now()
-	index, tr := p.pick(started)
-	resp, err := tr.RoundTrip(req)
-	id, elapsed := service.OpenAIShardWrite(req.Context(), index+1, started)
-	if err == nil && id != "" && strings.EqualFold(req.URL.Scheme+"://"+req.URL.Host, p.origin) {
-		p.observe(index, tr, id, elapsed, time.Now())
+	index, tr := p.pick(time.Now())
+	if strings.EqualFold(req.URL.Scheme+"://"+req.URL.Host, p.origin) {
+		req = service.TraceOpenAIShard(req, index+1, func(id string, elapsed time.Duration, at time.Time) {
+			p.observe(index, tr, id, elapsed, at)
+		})
 	}
-	return resp, err
+	return tr.RoundTrip(req)
 }
 
 // Retire a pool only on repeated slow writes on the same connection. A new
@@ -122,14 +121,28 @@ func (p *openAITransportPool) updateShard(index int, tr *http.Transport, id stri
 	if shard.transport != tr || now.Before(shard.coolUntil) {
 		return false, nil
 	}
-	if elapsed < slowOpenAIWrite {
-		if shard.slowConn == id {
-			shard.slowConn = ""
-		}
+	previous, seen := shard.slowWrites[id]
+	if seen && now.Before(previous) {
 		return false, nil
 	}
-	if shard.slowConn != id || now.Sub(shard.slowAt) > slowOpenAIWindow {
-		shard.slowConn, shard.slowAt = id, now
+	if elapsed < slowOpenAIWrite {
+		delete(shard.slowWrites, id)
+		return false, nil
+	}
+	if !seen || now.Sub(previous) > slowOpenAIWindow {
+		if shard.slowWrites == nil {
+			shard.slowWrites = make(map[string]time.Time)
+		}
+		if !seen && len(shard.slowWrites) >= maxSlowOpenAIConnections {
+			var oldest string
+			for conn, at := range shard.slowWrites {
+				if oldest == "" || at.Before(shard.slowWrites[oldest]) {
+					oldest = conn
+				}
+			}
+			delete(shard.slowWrites, oldest)
+		}
+		shard.slowWrites[id] = now
 		return false, nil
 	}
 	replacement, err := p.build(index)

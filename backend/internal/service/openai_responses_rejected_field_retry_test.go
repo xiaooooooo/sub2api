@@ -666,6 +666,45 @@ func TestOpenAIGatewayService_ComposesProactiveNamespaceStripWithRejectedFieldRe
 	require.False(t, gjson.GetBytes(upstream.bodies[1], "max_output_tokens").Exists())
 }
 
+func TestOpenAIRelayCacheKeyRetry(t *testing.T) {
+	const rejected = `{"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}`
+	for _, tc := range []struct {
+		name, key, rejection string
+		attempts             int
+	}{
+		{"injected", "", rejected, 2},
+		{"named in message", "", `{"error":{"message":"Unsupported parameter: prompt_cache_key"}}`, 2},
+		{"client key", `,"prompt_cache_key":"client"`, rejected, 1},
+		{"unrelated", "", `{"error":{"code":"unsupported_parameter","param":"other"}}`, 1},
+		{"ambiguous", "", `{"error":{"param":"other","message":"Unsupported parameter: prompt_cache_key"}}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.4","stream":false,"input":"first"` + tc.key + "}")
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				newOpenAIRejectedFieldTestResponse(400, tc.rejection),
+				newOpenAIRejectedFieldTestResponse(200, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1}}`),
+			}}
+			svc := newOpenAIRejectedFieldTestService(upstream)
+			svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"compat.example"}
+			c := newOpenAIRejectedFieldTestContext(body)
+			c.Set("api_key", &APIKey{ID: 42})
+			c.Request.Header.Set("session_id", "thread")
+			_, err := svc.Forward(t.Context(), c, newOpenAIRejectedFieldTestAccount(), body)
+			require.Len(t, upstream.bodies, tc.attempts)
+			key := gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").String()
+			require.NotEmpty(t, key)
+			if tc.key != "" {
+				require.Equal(t, "client", key)
+			}
+			if tc.attempts == 2 {
+				require.NoError(t, err)
+				require.False(t, gjson.GetBytes(upstream.bodies[1], "prompt_cache_key").Exists())
+				require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
+			}
+		})
+	}
+}
+
 func newOpenAIRejectedFieldTestService(upstream *httpUpstreamRecorder) *OpenAIGatewayService {
 	return &OpenAIGatewayService{
 		cfg: &config.Config{Security: config.SecurityConfig{

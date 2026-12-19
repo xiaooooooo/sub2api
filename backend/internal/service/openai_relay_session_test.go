@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -199,13 +201,24 @@ func TestOpenAIOutputTimingShardTrace(t *testing.T) {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader("request"))
 		require.NoError(t, err)
 		req, timing := traceOpenAIOutput(req, nil)
+		writes := make(chan string, 1)
+		req = TraceOpenAIShard(req, 2, func(id string, elapsed time.Duration, _ time.Time) {
+			if elapsed < 0 {
+				t.Error("negative write duration")
+			}
+			writes <- id
+		})
 		resp, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		timing.response(resp, time.Now())
 		require.NoError(t, resp.Body.Close())
-		id, elapsed := OpenAIShardWrite(req.Context(), 2, timing.dispatch)
+		var id string
+		select {
+		case id = <-writes:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing HTTP/2 write callback")
+		}
 		require.Regexp(t, "^[0-9a-f]+$", id)
-		require.GreaterOrEqual(t, elapsed, time.Duration(0))
 		if i > 0 {
 			require.Equal(t, previous, id)
 		}
@@ -219,9 +232,36 @@ func TestOpenAIOutputTimingShardTrace(t *testing.T) {
 		require.Contains(t, fields, "connection_observed_ms")
 		require.Equal(t, "HTTP/2.0", fields["upstream_protocol"])
 		require.Equal(t, int32(2), fields["upstream_shard"])
-		stale, _ := OpenAIShardWrite(req.Context(), 1, timing.headersAt.Add(time.Second))
-		require.Empty(t, stale)
 	}
+}
+
+func TestOpenAIOutputTimingWriteBeforeHeaders(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	writes := 0
+	req = TraceOpenAIShard(req, 1, func(string, time.Duration, time.Time) { writes++ })
+	trace := httptrace.ContextClientTrace(req.Context())
+	acquire := func() { trace.GotConn(httptrace.GotConnInfo{Conn: conn}) }
+	write := func(err error) { trace.WroteRequest(httptrace.WroteRequestInfo{Err: err}) }
+	acquire()
+	write(nil)
+	require.Equal(t, 1, writes)
+	acquire()
+	write(&net.OpError{Op: "write", Err: os.ErrDeadlineExceeded})
+	require.Equal(t, 2, writes)
+	acquire()
+	write(&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded})
+	acquire()
+	trace.GotFirstResponseByte()
+	write(nil)
+	acquire()
+	cancel()
+	write(&net.OpError{Op: "write", Err: os.ErrDeadlineExceeded})
+	require.Equal(t, 2, writes)
 }
 
 func TestOpenAIOutputTimingTrace(t *testing.T) {

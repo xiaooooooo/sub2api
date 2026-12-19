@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,15 +65,31 @@ func upstreamRejectedGzip(resp *http.Response) bool {
 	}
 	// RFC 9110 section 12.5.3 distinguishes a rejected content coding from
 	// an unsupported media type by the Accept-Encoding field on a 415.
-	if resp.StatusCode == http.StatusUnsupportedMediaType && len(resp.Header.Values("Accept-Encoding")) > 0 {
+	if resp.StatusCode == http.StatusUnsupportedMediaType && excludesGzip(resp.Header.Values("Accept-Encoding")) {
 		return true
 	}
 	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return false
 	}
-	body, ok := bufferSmallResponseBody(resp, 8<<10)
+	const limit = 8 << 10
+	body, ok := bufferSmallResponseBody(resp, limit)
 	if !ok {
 		return false
+	}
+	// Inspect a copy so the normal response decoder still receives the
+	// original headers and wire bytes on an unrelated or malformed error.
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		probe := &http.Response{Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(body))}
+		decompressResponseBody(probe)
+		defer probe.Body.Close()
+		if probe.Header.Get("Content-Encoding") != "" {
+			return false
+		}
+		decoded, err := io.ReadAll(io.LimitReader(probe.Body, limit+1))
+		if err != nil || len(decoded) > limit {
+			return false
+		}
+		body = decoded
 	}
 	if !gjson.ValidBytes(body) {
 		return explicitGzipRejection(string(body))
@@ -84,6 +101,34 @@ func upstreamRejectedGzip(resp *http.Response) bool {
 		}
 	}
 	return false
+}
+
+func excludesGzip(values []string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	wildcard := false
+	for _, item := range strings.Split(strings.Join(values, ","), ",") {
+		name, params, _ := strings.Cut(strings.TrimSpace(item), ";")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name != "gzip" && name != "x-gzip" && name != "*" {
+			continue
+		}
+		quality := 1.0
+		if params != "" {
+			key, value, _ := strings.Cut(params, "=")
+			q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if !strings.EqualFold(strings.TrimSpace(key), "q") || err != nil {
+				return false
+			}
+			quality = q
+		}
+		if name != "*" {
+			return quality == 0
+		}
+		wildcard = quality > 0
+	}
+	return !wildcard
 }
 
 func explicitGzipRejection(message string) bool {

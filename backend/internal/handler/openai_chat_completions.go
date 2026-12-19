@@ -477,6 +477,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						zap.Int("switch_count", switchCount),
 						zap.Int("max_switches", maxAccountSwitches),
 					}, failoverErr)
+					h.gatewayService.ReleaseOpenAIFailedBinding(c.Request.Context(), apiKey.GroupID, selection.SessionHashForBinding(sessionHash), account.ID, failoverErr)
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
 					continue
 				}

@@ -1146,6 +1146,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	skipRelayCacheKey := false
 	var timing *openAIOutputTiming
 	if reqStream {
 		defer func() { timing.log(ctx, c, account.ID, startTime, false) }()
@@ -1160,7 +1161,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildOpenAIResponsesRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, cacheProbe)
+		upstreamReq, err := s.buildOpenAIResponsesRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, cacheProbe, skipRelayCacheKey)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1276,6 +1277,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					continue
 				}
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", account.Name)
+			}
+			// Injection only changed the wire body. Retry the original bytes once
+			// on this account, retaining the same isolated session headers.
+			if !skipRelayCacheKey && c.GetBool(openAIRelayCacheKeyInjected) && rejectedRelayCacheKey(resp.StatusCode, respBody) && rejectedFieldRetryState.budget.take() {
+				skipRelayCacheKey = true
+				continue
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
@@ -1543,10 +1550,10 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
-	return s.buildOpenAIResponsesRequest(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil)
+	return s.buildOpenAIResponsesRequest(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil, false)
 }
 
-func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, cacheProbe *cacheDiagnostic) (*http.Request, error) {
+func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, cacheProbe *cacheDiagnostic, skipRelayCacheKey bool) (*http.Request, error) {
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {
@@ -1601,7 +1608,7 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, 
 		return nil, err
 	}
 
-	body, relayID := s.relaySession(c, account, targetURL, body, false)
+	body, relayID := s.relaySession(c, account, targetURL, body, skipRelayCacheKey)
 	if cacheProbe != nil {
 		cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
 	}

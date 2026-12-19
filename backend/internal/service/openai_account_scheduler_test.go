@@ -4000,6 +4000,69 @@ func int64PtrForTest(v int64) *int64 {
 	return &v
 }
 
+type weightedOwnerLookupRepo struct {
+	schedulerGroupAwareOpenAIAccountRepo
+	lookupErr error
+}
+
+func (r weightedOwnerLookupRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if id == 1 && r.lookupErr != nil {
+		return nil, r.lookupErr
+	}
+	return r.schedulerGroupAwareOpenAIAccountRepo.GetByID(ctx, id)
+}
+
+func TestOpenAISchedulerWeightedStickyOwner(t *testing.T) {
+	group := int64(123)
+	cooldown := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name      string
+		configure func(*Account)
+		lookupErr error
+		want      int64
+	}{
+		{"disabled", func(a *Account) { a.Schedulable = false }, nil, 2},
+		{"moved", func(a *Account) { a.GroupIDs = []int64{456} }, nil, 2},
+		{"cooldown", func(a *Account) { a.RateLimitResetAt = &cooldown }, nil, 1},
+		{"deleted", nil, ErrAccountNotFound, 2},
+		{"read error", nil, context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{group}}
+			healthy := owner
+			healthy.ID = 2
+			accounts := []Account{healthy}
+			if tc.configure != nil {
+				tc.configure(&owner)
+				accounts = append(accounts, owner)
+			}
+			cache := &conditionalOpenAICache{}
+			cache.sessionBindings = map[string]int64{"openai:thread": 1}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, cache: cache,
+				accountRepo:        weightedOwnerLookupRepo{schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: accounts}}, tc.lookupErr},
+				concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{2: true}}),
+			}
+			scheduler := &defaultOpenAIAccountScheduler{service: svc, stats: newOpenAIAccountRuntimeStats()}
+			selection, _, _, _, err := scheduler.selectByLoadBalance(t.Context(), OpenAIAccountScheduleRequest{
+				Platform: PlatformOpenAI, GroupID: &group, SessionHash: "thread", StickyWeighted: true, StickyAccountID: 1,
+			})
+			require.NoError(t, err)
+			require.True(t, selection.Acquired)
+			defer selection.ReleaseFunc()
+			require.Equal(t, int64(2), selection.Account.ID)
+			require.Equal(t, tc.want, cache.sessionBindings["openai:thread"])
+			if tc.want == 1 {
+				fallback, err := scheduler.tryFallbackToWeightedSticky(t.Context(), OpenAIAccountScheduleRequest{
+					Platform: PlatformOpenAI, GroupID: &group, SessionHash: "thread", StickyWeighted: true, StickyAccountID: 1,
+				})
+				require.NoError(t, err)
+				require.Nil(t, fallback)
+				require.Equal(t, tc.want, cache.sessionBindings["openai:thread"])
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackSkipsOutOfGroupStickyAccount(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 

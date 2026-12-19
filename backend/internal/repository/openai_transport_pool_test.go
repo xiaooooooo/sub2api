@@ -131,6 +131,19 @@ func TestOpenAITransportHostAndProxy(t *testing.T) {
 	require.Len(t, fallbackPool.shards, 1)
 }
 
+func TestOpenAITransportInterleavedWrites(t *testing.T) {
+	pool, err := newOpenAITransportPool(http2KeepAliveTestPoolSettings(), nil, upstreamProtocolModeOpenAIH2, 1, "https://relay.test")
+	require.NoError(t, err)
+	defer pool.CloseIdleConnections()
+	old := pool.shards[0].transport
+	now := time.Now()
+	pool.observe(0, old, "a", slowOpenAIWrite, now)
+	pool.observe(0, old, "b", slowOpenAIWrite, now.Add(time.Second))
+	require.Same(t, old, pool.shards[0].transport)
+	pool.observe(0, old, "a", slowOpenAIWrite, now.Add(2*time.Second))
+	require.NotSame(t, old, pool.shards[0].transport)
+}
+
 func TestOpenAITransportConcurrentCooldown(t *testing.T) {
 	pool, err := newOpenAITransportPool(http2KeepAliveTestPoolSettings(), nil, upstreamProtocolModeOpenAIH2, 2, "https://relay.test")
 	require.NoError(t, err)

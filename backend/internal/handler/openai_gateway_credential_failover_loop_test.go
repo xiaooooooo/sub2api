@@ -18,10 +18,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -759,6 +762,43 @@ func TestGrokOAuthMissingSelectedRowRetriesHealthyAccountWithoutMutation(t *test
 	require.Empty(t, repo.setTempIDs)
 }
 
+func stickyFailoverCache(t *testing.T) (service.GatewayCache, func()) {
+	t.Helper()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return repository.NewGatewayCache(client), func() {
+		t.Helper()
+		var hashLengths []int
+		for _, key := range server.Keys() {
+			// Response IDs share the prefix but use a separate subnamespace.
+			hash, ok := strings.CutPrefix(key, "sticky_session:901:openai:")
+			if !ok || strings.Contains(hash, ":") {
+				continue
+			}
+			owner, err := server.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, "802", owner)
+			hashLengths = append(hashLengths, len(hash))
+		}
+		require.ElementsMatch(t, []int{16, 64}, hashLengths, "current and legacy session hashes")
+	}
+}
+
+func TestOpenAIChatStickyFailover(t *testing.T) {
+	cache, check := stickyFailoverCache(t)
+	_, _, upstream, router, cleanup := newGrokCredentialFailoverHandlerWithCache(t, "revoked", cache)
+	defer cleanup()
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", strings.NewReader(`{"model":"grok","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("session_id", "sticky-failover")
+	router.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, []int64{802}, upstream.accountHits())
+	check()
+}
+
 func TestResponsesWebSocketCredentialFailoverLoop(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dial := func(t *testing.T, router *gin.Engine) (*coderws.Conn, func()) {
@@ -781,7 +821,8 @@ func TestResponsesWebSocketCredentialFailoverLoop(t *testing.T) {
 	}
 
 	t.Run("revoked account selects healthy account", func(t *testing.T) {
-		_, repo, upstream, router, cleanup := newGrokCredentialFailoverHandler(t, "revoked")
+		cache, check := stickyFailoverCache(t)
+		_, repo, upstream, router, cleanup := newGrokCredentialFailoverHandlerWithCache(t, "revoked", cache)
 		defer cleanup()
 		conn, closeConn := dial(t, router)
 		defer closeConn()
@@ -792,6 +833,7 @@ func TestResponsesWebSocketCredentialFailoverLoop(t *testing.T) {
 		cancel()
 		require.NoError(t, err)
 		require.Contains(t, string(payload), "resp_healthy")
+		check()
 		require.Equal(t, []int64{801}, repo.errorIDs())
 		require.Equal(t, 2, repo.selectorCalls())
 		require.Equal(t, []int64{802}, upstream.accountHits())
@@ -840,6 +882,11 @@ func findHandlerRefresherStarted(router *gin.Engine) <-chan struct{} {
 }
 
 func newGrokCredentialFailoverHandler(t *testing.T, mode string) (*OpenAIGatewayHandler, *grokCredentialHandlerRepo, *grokCredentialHandlerUpstream, *gin.Engine, func()) {
+	t.Helper()
+	return newGrokCredentialFailoverHandlerWithCache(t, mode, nil)
+}
+
+func newGrokCredentialFailoverHandlerWithCache(t *testing.T, mode string, sticky service.GatewayCache) (*OpenAIGatewayHandler, *grokCredentialHandlerRepo, *grokCredentialHandlerUpstream, *gin.Engine, func()) {
 	t.Helper()
 	groupID := int64(901)
 	accounts := []service.Account{
@@ -923,9 +970,11 @@ func newGrokCredentialFailoverHandler(t *testing.T, mode string) (*OpenAIGateway
 	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 3
+	cfg.Gateway.OpenAIWS.SessionHashDualWriteOld = true
+	cfg.Gateway.OpenAIWS.SessionHashReadOldFallback = true
 	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gateway := service.NewOpenAIGatewayService(
-		repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		repo, nil, nil, nil, nil, nil, sticky, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCache, upstream,
 		&service.DeferredService{}, nil, provider, nil, nil, nil, nil, nil,
 	)

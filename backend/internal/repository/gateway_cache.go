@@ -70,6 +70,57 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	return c.rdb.Del(ctx, key).Err()
 }
 
+// The primary owns the session. Consult the migration key only on a miss.
+// Never refresh a stale owner or recreate a deleted binding on refresh.
+var updateOpenAISticky = redis.NewScript(`
+local op, id = ARGV[1], ARGV[2]
+local primary = redis.call('GET', KEYS[1])
+local legacy = KEYS[2] and redis.call('GET', KEYS[2])
+local owner = primary
+if not owner and ARGV[5] == '1' then owner = legacy end
+if op == 'delete' then
+    if primary == id then redis.call('DEL', KEYS[1]) end
+    if legacy == id or (primary == id and legacy) then redis.call('DEL', KEYS[2]) end
+    return 1
+end
+if op == 'refresh' then
+    if owner ~= id then return 0 end
+    if primary == id then redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
+    if legacy == id then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
+    return 1
+end
+if op == 'bind' and owner and owner ~= id then return 0 end
+redis.call('SET', KEYS[1], id, 'PX', ARGV[3])
+if KEYS[2] and ARGV[6] == '1' then
+    redis.call('SET', KEYS[2], id, 'PX', ARGV[4])
+elseif legacy and legacy ~= id then
+    redis.call('DEL', KEYS[2])
+end
+return 1
+`)
+
+func (c *gatewayCache) UpdateOpenAISticky(ctx context.Context, u service.OpenAIStickyUpdate) (bool, error) {
+	if u.Primary == "" || u.AccountID <= 0 {
+		return false, errors.New("invalid OpenAI sticky binding")
+	}
+	keys := []string{buildSessionKey(u.GroupID, u.Primary)}
+	if u.Legacy != "" && u.Legacy != u.Primary && (u.ReadLegacy || u.WriteLegacy) {
+		keys = append(keys, buildSessionKey(u.GroupID, u.Legacy))
+	}
+	switch u.Operation {
+	case service.OpenAIStickyBind, service.OpenAIStickySet, service.OpenAIStickyRefresh:
+		if u.TTL < time.Millisecond || (len(keys) == 2 && u.LegacyTTL < time.Millisecond) {
+			return false, errors.New("invalid OpenAI sticky TTL")
+		}
+	case service.OpenAIStickyDelete:
+	default:
+		return false, errors.New("unknown OpenAI sticky operation")
+	}
+	n, err := updateOpenAISticky.Run(ctx, c.rdb, keys, string(u.Operation), u.AccountID,
+		u.TTL.Milliseconds(), u.LegacyTTL.Milliseconds(), u.ReadLegacy, u.WriteLegacy).Int()
+	return n == 1, err
+}
+
 var deleteStickySessionIfBound = redis.NewScript(`
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])

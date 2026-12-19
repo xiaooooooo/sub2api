@@ -501,15 +501,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		if escapedSticky {
 			req.PreserveStickyBinding = true
 		}
-	} else if req.StickyAccountID > 0 && !req.DisableStickyEscape {
-		// A weighted session can also spill over while its account is slow.
-		cfg := s.service.openAIStickyEscapeConfig()
-		_, sample := s.stats.snapshot(req.StickyAccountID)
-		if sample.slow(cfg) {
-			req.PreserveStickyBinding = true
-		}
 	}
-
 	selection, candidateCount, topK, loadSkew, err := s.selectByLoadBalance(ctx, req)
 	decision.Layer = openAIAccountScheduleLayerLoadBalance
 	decision.CandidateCount = candidateCount
@@ -521,8 +513,6 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if selection != nil && selection.Account != nil {
 		decision.SelectedAccountID = selection.Account.ID
 		decision.SelectedAccountType = selection.Account.Type
-		// A temporary spillover must survive the handler's post-wait bind too.
-		selection.preserveStickyBinding = req.PreserveStickyBinding
 		if req.StickyWeighted {
 			if req.StickyPreviousAccountID > 0 && selection.Account.ID == req.StickyPreviousAccountID {
 				decision.StickyPreviousHit = true
@@ -634,7 +624,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	if acquireErr == nil && result != nil && result.Acquired {
 		if !req.PreserveStickyBinding {
-			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
+			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, accountID, s.service.openAIWSSessionStickyTTL())
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 			Account:     account,
@@ -1391,9 +1381,8 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		}
 		account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
 		if account == nil {
-			if !req.PreserveStickyBinding && accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
-				_ = s.service.deleteOpenAIStickyIfBound(ctx, req.GroupID, req.SessionHash, accountID)
-			}
+			// A transient cooldown, admission veto or failed read can also
+			// return nil. Only weightedOwnerInvalid confirms a stale owner.
 			continue
 		}
 		if !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) {
@@ -1522,15 +1511,59 @@ func (s openAISelectionFilterStats) summary(extra string) string {
 	return b.String()
 }
 
+// A missing candidate may just be cooling down. Only release confirmed stale
+// bindings, and avoid a second lookup for owners already in the group pool.
+func (s *defaultOpenAIAccountScheduler) weightedOwnerInvalid(ctx context.Context, req OpenAIAccountScheduleRequest, accounts []Account) bool {
+	if _, excluded := req.ExcludedIDs[req.StickyAccountID]; excluded || req.SessionHash == "" {
+		return false
+	}
+	for i := range accounts {
+		if accounts[i].ID == req.StickyAccountID {
+			return !accounts[i].IsActive() || !accounts[i].Schedulable
+		}
+	}
+	owner, err := s.service.getSchedulableAccount(ctx, req.StickyAccountID)
+	if err != nil || owner == nil {
+		return errors.Is(err, ErrAccountNotFound)
+	}
+	return !owner.IsActive() || !owner.Schedulable || !s.service.openAIAccountMatchesSchedulingGroup(owner, req.GroupID)
+}
+
 func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 	ctx context.Context,
 	req OpenAIAccountScheduleRequest,
 ) (*AccountSelectionResult, int, int, float64, error) {
-	budget := newOpenAISelectionProbeBudget()
 	accounts, err := s.service.listSchedulableAccounts(ctx, req.GroupID, req.Platform)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
+	if req.StickyWeighted && req.StickyAccountID > 0 && !req.PreserveStickyBinding && s.weightedOwnerInvalid(ctx, req, accounts) {
+		_ = s.service.deleteOpenAIStickyIfBound(ctx, req.GroupID, req.SessionHash, req.StickyAccountID)
+		req.StickyAccountID = 0
+	}
+	if req.StickyWeighted && req.StickyAccountID > 0 && !req.DisableStickyEscape {
+		// A weighted session can also spill over while its account is slow.
+		cfg := s.service.openAIStickyEscapeConfig()
+		_, sample := s.stats.snapshot(req.StickyAccountID)
+		if sample.slow(cfg) {
+			req.PreserveStickyBinding = true
+		}
+	}
+
+	selection, count, topK, skew, err := s.selectFromAccounts(ctx, req, accounts)
+	if selection != nil {
+		// A temporary spillover must survive the handler's post-wait bind too.
+		selection.preserveStickyBinding = req.PreserveStickyBinding
+	}
+	return selection, count, topK, skew, err
+}
+
+func (s *defaultOpenAIAccountScheduler) selectFromAccounts(
+	ctx context.Context,
+	req OpenAIAccountScheduleRequest,
+	accounts []Account,
+) (*AccountSelectionResult, int, int, float64, error) {
+	budget := newOpenAISelectionProbeBudget()
 	if len(accounts) == 0 {
 		return nil, 0, 0, 0, noAvailableOpenAISelectionError(req.RequestedModel, false, openAISelectionFilterStats{}.summary(""))
 	}

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/stretchr/testify/require"
 )
 
 func newGzipTestService(hosts ...string) *httpUpstreamService {
@@ -70,6 +72,55 @@ func TestUpstreamGzipAutoFallback(t *testing.T) {
 	if got := strings.Join(encodings, ","); got != "gzip,,,gzip,gzip,gzip" {
 		t.Fatalf("unexpected encodings %q", got)
 	}
+}
+
+func TestUpstreamGzipEncodedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		retry         bool
+	}{
+		{"explicit", `{"error":{"code":"unsupported_content_encoding"}}`, true},
+		{"unrelated", `{"error":{"code":"invalid_parameter"}}`, false},
+		{"oversize", "gzip is not supported" + strings.Repeat(" ", 8192), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var encoded bytes.Buffer
+			writer := gzip.NewWriter(&encoded)
+			_, err := io.WriteString(writer, tc.message)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			svc := newGzipTestService()
+			svc.cfg.Gateway.UpstreamGzipAuto = true
+			var encodings []string
+			base := gzipRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_ = req.Body.Close()
+				encodings = append(encodings, req.Header.Get("Content-Encoding"))
+				if len(encodings) > 1 {
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: 400, Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(bytes.NewReader(encoded.Bytes()))}, nil
+			})
+			req := newGzipJSONRequest(t, "api.test", gzipRepeatableJSON())
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := svc.httpClientWithGzip(&http.Client{Transport: base}).Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			_, remembered := svc.gzipUnsupported.Get(gzipOrigin(req))
+			require.Equal(t, tc.retry, remembered)
+			if tc.retry {
+				require.Equal(t, []string{"gzip", ""}, encodings)
+				return
+			}
+			require.Equal(t, []string{"gzip"}, encodings)
+			require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, encoded.Bytes(), got)
+		})
+	}
+	require.False(t, excludesGzip([]string{"gzip, br"}))
+	require.False(t, excludesGzip([]string{"*"}))
+	require.True(t, excludesGzip([]string{"*, gzip;q=0"}))
 }
 
 func TestUpstreamGzipAutoRetryPolicy(t *testing.T) {

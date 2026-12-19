@@ -3345,12 +3345,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return nil
 	}
 
+	// Keep the legacy session key on the same context used for WS selection and failover.
+	c.Request = c.Request.WithContext(ctx)
 	sessionHash := h.gatewayService.GenerateSessionHashWithFallback(
 		c,
 		firstMessage,
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
-	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
+	ctx = service.WithOpenAIGuardianParentAffinity(c.Request.Context(), c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	profitVetoCount := 0
@@ -3378,7 +3380,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return true
 		}
 	}
-	handleWSFailover := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
+	handleWSFailover := func(selection *service.AccountSelectionResult, failoverErr *service.UpstreamFailoverError) bool {
+		account := selection.Account
 		if ctx.Err() != nil {
 			return false
 		}
@@ -3415,7 +3418,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if ctx.Err() != nil {
 			return false
 		}
-		return ensureUserSlotHeld()
+		if !ensureUserSlotHeld() {
+			return false
+		}
+		h.gatewayService.ReleaseOpenAIFailedBinding(ctx, apiKey.GroupID, selection.SessionHashForBinding(sessionHash), account.ID, failoverErr)
+		return true
 	}
 
 	// 与 HTTP Responses 路径保持一致：生图意图请求要求账号支持 Responses API（#4417）。
@@ -3609,7 +3616,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
-				if handleWSFailover(account, failoverErr) {
+				if handleWSFailover(selection, failoverErr) {
 					continue
 				}
 				return
@@ -3988,7 +3995,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					wsFirstMessage = wsAttemptMessage
 					continue
 				}
-				if handleWSFailover(account, failoverErr) {
+				if handleWSFailover(selection, failoverErr) {
 					break
 				}
 				return

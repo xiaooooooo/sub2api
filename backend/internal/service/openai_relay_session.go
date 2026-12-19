@@ -14,7 +14,7 @@ const openAIRelayCacheKeyInjected = "openai_relay_cache_key_injected"
 
 // relaySession prepares the wire body before NewRequest so retries and gzip
 // see exactly the same bytes. Passthrough only normalizes session headers.
-func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, target string, body []byte, passthrough bool) ([]byte, string) {
+func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, target string, body []byte, preserveBody bool) ([]byte, string) {
 	// A retry on a different host shares the same Gin context.
 	if c != nil {
 		c.Set(openAIRelayCacheKeyInjected, false)
@@ -32,7 +32,7 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	}
 	for _, host := range s.cfg.Gateway.OpenAIRelaySessionHosts {
 		if strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname()) {
-			updated, id, injected := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, passthrough)
+			updated, id, injected := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, preserveBody)
 			c.Set(openAIRelayCacheKeyInjected, injected)
 			return updated, id
 		}
@@ -40,7 +40,7 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	return body, ""
 }
 
-func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthrough bool) (wire []byte, id string, injected bool) {
+func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, preserveBody bool) (wire []byte, id string, injected bool) {
 	fields, direct, ok := scanOpenAISessionRootFields(body)
 	if !ok || !direct || !shouldAutoInjectPromptCacheKeyForCompat(fields.model.String()) {
 		return body, "", false
@@ -52,7 +52,7 @@ func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, passthr
 		seed, _ = deriveOpenAIBodySessionHashes(body, false)
 	}
 	id = isolateOpenAISessionID(apiKeyID, seed)
-	if id == "" || passthrough || fields.promptCacheKey.Exists() {
+	if id == "" || preserveBody || fields.promptCacheKey.Exists() {
 		return body, id, false
 	}
 	updated, err := sjson.SetBytes(body, "prompt_cache_key", id)

@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"hash/maphash"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -50,14 +52,20 @@ type openAITraceKey struct{}
 var connectionSeed = maphash.MakeSeed()
 var connectionFirstSeen = gocache.New(time.Hour, 5*time.Minute)
 
-// Record time since first observation, without retaining connections or logging addresses.
-func newOpenAIConnSample(info httptrace.GotConnInfo) *openAIConnSample {
-	sample := &openAIConnSample{acquired: time.Now(), reused: info.Reused}
+func openAIConnectionID(info httptrace.GotConnInfo) string {
 	if info.Conn == nil || info.Conn.LocalAddr() == nil || info.Conn.RemoteAddr() == nil {
-		return sample
+		return ""
 	}
 	endpoints := info.Conn.LocalAddr().String() + "|" + info.Conn.RemoteAddr().String()
-	sample.id = strconv.FormatUint(maphash.String(connectionSeed, endpoints), 16)
+	return strconv.FormatUint(maphash.String(connectionSeed, endpoints), 16)
+}
+
+// Record time since first observation, without retaining connections or logging addresses.
+func newOpenAIConnSample(info httptrace.GotConnInfo) *openAIConnSample {
+	sample := &openAIConnSample{acquired: time.Now(), reused: info.Reused, id: openAIConnectionID(info)}
+	if sample.id == "" {
+		return sample
+	}
 	if first, ok := connectionFirstSeen.Get(sample.id); ok && info.Reused {
 		if since, valid := first.(time.Time); valid && since.Before(sample.acquired) {
 			sample.observedFor = sample.acquired.Sub(since)
@@ -80,19 +88,35 @@ func (sample *openAIConnSample) completedWrite(started time.Time) (time.Duration
 	return written.Sub(sample.acquired), true
 }
 
-// OpenAIShardWrite links a transport selection to the existing stream trace.
-func OpenAIShardWrite(ctx context.Context, shard int, started time.Time) (string, time.Duration) {
-	t, _ := ctx.Value(openAITraceKey{}).(*openAIOutputTiming)
-	if t == nil {
-		return "", 0
+// Observe writes at completion, before HTTP/2 response ordering can affect
+// the history. Each transport attempt (including gzip fallback) owns its trace.
+func TraceOpenAIShard(req *http.Request, shard int, observe func(string, time.Duration, time.Time)) *http.Request {
+	ctx := req.Context()
+	if t, _ := ctx.Value(openAITraceKey{}).(*openAIOutputTiming); t != nil {
+		t.shard.Store(int32(shard))
 	}
-	t.shard.Store(int32(shard))
-	sample := t.conn.Load()
-	elapsed, ok := sample.completedWrite(started)
-	if !ok {
-		return "", 0
+	var current atomic.Pointer[openAIConnSample]
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			current.Store(&openAIConnSample{acquired: time.Now(), id: openAIConnectionID(info)})
+		},
+		GotFirstResponseByte: func() { current.Store(nil) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			at := time.Now()
+			sample := current.Swap(nil)
+			if sample == nil || sample.id == "" || ctx.Err() != nil {
+				return
+			}
+			if info.Err != nil {
+				var op *net.OpError
+				if !errors.As(info.Err, &op) || op.Op != "write" || !op.Timeout() {
+					return
+				}
+			}
+			observe(sample.id, at.Sub(sample.acquired), at)
+		},
 	}
-	return sample.id, elapsed
+	return req.WithContext(httptrace.WithClientTrace(ctx, trace))
 }
 
 func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Request, *openAIOutputTiming) {
