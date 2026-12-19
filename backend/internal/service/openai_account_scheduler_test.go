@@ -2632,6 +2632,59 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyEscapeByTT
 	}
 }
 
+func TestOpenAISchedulerSlowStickyFallbackAndRecovery(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	groupID := int64(10101)
+	accounts := []Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}},
+		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}},
+	}
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.SessionSticky = 10
+	cfg.Gateway.OpenAIScheduler.StickyEscapeTTFTMs = 15000
+	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
+	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:slow": 1}}
+	slots := schedulerTestConcurrencyCache{acquireResults: map[int64]bool{1: true, 2: true}}
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true", "true"),
+		concurrencyService: NewConcurrencyService(slots),
+		openaiAccountStats: newOpenAIAccountRuntimeStats(),
+	}
+	check := func(want int64, excluded map[int64]struct{}) {
+		t.Helper()
+		selection, decision, err := svc.SelectAccountWithScheduler(t.Context(), &groupID, "", "slow", "gpt-5.1", excluded, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.NotNil(t, selection)
+		require.True(t, selection.Acquired)
+		defer selection.ReleaseFunc()
+		require.Equal(t, 1, decision.TopK)
+		require.Equal(t, want, selection.Account.ID)
+		require.Equal(t, int64(1), cache.sessionBindings["openai:slow"])
+		if want == 2 {
+			require.True(t, selection.preserveStickyBinding)
+		}
+	}
+	slow, fast := 20000, 1000
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &slow)
+	check(2, nil)
+	slots.acquireResults[2] = false
+	check(1, nil)
+	slots.acquireResults[2] = true
+	check(1, map[int64]struct{}{2: {}})
+	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = false
+	check(1, nil)
+	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &fast)
+	check(2, nil)
+	svc.ReportOpenAIAccountScheduleResult(&accounts[0], "gpt-5.1", true, &fast)
+	check(1, nil)
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyEscapeByErrorRate(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(10102)

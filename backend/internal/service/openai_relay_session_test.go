@@ -103,8 +103,11 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		data := ": heartbeat\n\n" + `data: {"type":"response.output_text.delta","delta":"private"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n"
 		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))}}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-		_, err := svc.Forward(ctx, c, account, []byte(`{"model":"gpt-5.4","input":"test","stream":true}`))
+		result, err := svc.Forward(ctx, c, account, []byte(`{"model":"gpt-5.4","input":"test","stream":true}`))
 		require.NoError(t, err)
+		require.NotNil(t, result.firstVisibleMs)
+		require.Positive(t, *result.SchedulingTTFTMs())
+		require.Equal(t, 10, result.Usage.InputTokens)
 		entries := logs.FilterMessage("openai.first_visible_output").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -113,6 +116,26 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		require.Contains(t, fields, "visible_to_flush_ms")
 		require.NotContains(t, fields, "connection_reused")
 	}
+}
+
+func TestOpenAIOutputTimingSchedulingTTFT(t *testing.T) {
+	dispatch := time.Now()
+	timing := &openAIOutputTiming{
+		firstDispatch: dispatch.Add(-5 * time.Second),
+		dispatch:      dispatch,
+		visibleAt:     dispatch.Add(16 * time.Second),
+		flushedAt:     dispatch.Add(25 * time.Second),
+	}
+	firstToken := 4000
+	result := &OpenAIForwardResult{FirstTokenMs: &firstToken, firstVisibleMs: timing.firstVisibleMs()}
+	require.Equal(t, 16000, *result.SchedulingTTFTMs())
+	require.Equal(t, 4000, *result.FirstTokenMs)
+
+	for _, missing := range []*openAIOutputTiming{nil, {dispatch: dispatch}, {visibleAt: dispatch}} {
+		result.firstVisibleMs = missing.firstVisibleMs()
+		require.Same(t, result.FirstTokenMs, result.SchedulingTTFTMs())
+	}
+	require.Nil(t, (&OpenAIForwardResult{}).SchedulingTTFTMs())
 }
 
 func TestOpenAIOutputTimingTrace(t *testing.T) {

@@ -69,6 +69,16 @@ func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Requ
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), t
 }
 
+// Measure the current upstream attempt, excluding queueing, earlier attempts
+// and the downstream flush. The scheduler ignores non-positive samples.
+func (t *openAIOutputTiming) firstVisibleMs() *int {
+	if t == nil || t.dispatch.IsZero() || t.visibleAt.Before(t.dispatch) {
+		return nil
+	}
+	ms := max(1, int(t.visibleAt.Sub(t.dispatch).Milliseconds()))
+	return &ms
+}
+
 func (t *openAIOutputTiming) response(resp *http.Response, at time.Time) {
 	if t != nil && resp != nil {
 		t.status, t.headersAt = resp.StatusCode, at

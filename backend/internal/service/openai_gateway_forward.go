@@ -1485,6 +1485,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			firstVisibleMs:                timing.firstVisibleMs(),
 		}
 		if imageCount > 0 {
 			forwardResult.ImageCount = imageCount

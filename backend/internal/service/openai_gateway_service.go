@@ -295,6 +295,7 @@ type OpenAIForwardResult struct {
 	ResponseHeaders       http.Header
 	Duration              time.Duration
 	FirstTokenMs          *int
+	firstVisibleMs        *int
 	ClientDisconnect      bool
 	ImageCount            int
 	// ImageEndpoint 标记请求来自专用图片端点；分组 image_count_billing 开关
@@ -322,6 +323,15 @@ type OpenAIForwardResult struct {
 	wsReplayInputExists          bool
 	wsReplayOutputsComplete      bool
 	wsAccountFailoverReplayInput []json.RawMessage
+}
+
+// SchedulingTTFTMs prefers visible output for streamed Responses. Other paths
+// and streams without a visible event use the existing first-token metric.
+func (r *OpenAIForwardResult) SchedulingTTFTMs() *int {
+	if r.firstVisibleMs != nil {
+		return r.firstVisibleMs
+	}
+	return r.FirstTokenMs
 }
 
 // SucceededForScheduling reports whether this result is an upstream success

@@ -491,6 +491,13 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		if escapedSticky {
 			req.PreserveStickyBinding = true
 		}
+	} else if req.StickyAccountID > 0 && !req.DisableStickyEscape {
+		// A weighted session can also spill over while its account is slow.
+		cfg := s.service.openAIStickyEscapeConfig()
+		_, ttft, known := s.stats.snapshot(req.StickyAccountID)
+		if cfg.enabled && known && ttft > cfg.ttftMs {
+			req.PreserveStickyBinding = true
+		}
 	}
 
 	selection, candidateCount, topK, loadSkew, err := s.selectByLoadBalance(ctx, req)
@@ -1105,7 +1112,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 	req OpenAIAccountScheduleRequest,
 	plan openAIAccountLoadPlan,
 ) []openAIAccountCandidateScore {
-	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+	rankPool := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
 		if len(pool) == 0 || plan.topK <= 0 {
 			return nil
 		}
@@ -1153,6 +1160,34 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 			return isOpenAIAccountCandidateBetter(overflow[i], overflow[j])
 		})
 		return append(primary, overflow...)
+	}
+
+	// Split before top-K and sticky weighting so neither can immediately
+	// reselect a slow account. Keep it available for capacity fallback.
+	cfg := s.service.openAIStickyEscapeConfig()
+	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+		if !cfg.enabled || req.DisableStickyEscape || len(pool) < 2 {
+			return rankPool(pool)
+		}
+		slowCount := 0
+		for _, candidate := range pool {
+			if candidate.hasTTFT && candidate.ttft > cfg.ttftMs {
+				slowCount++
+			}
+		}
+		if slowCount == 0 || slowCount == len(pool) {
+			return rankPool(pool)
+		}
+		normal := make([]openAIAccountCandidateScore, 0, len(pool)-slowCount)
+		slow := make([]openAIAccountCandidateScore, 0, slowCount)
+		for _, candidate := range pool {
+			if candidate.hasTTFT && candidate.ttft > cfg.ttftMs {
+				slow = append(slow, candidate)
+			} else {
+				normal = append(normal, candidate)
+			}
+		}
+		return append(rankPool(normal), rankPool(slow)...)
 	}
 
 	if req.RequireCompact {
