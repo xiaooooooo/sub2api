@@ -34,6 +34,7 @@ var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
 	visibleAt, visibleFlushedAt time.Time
+	events                      openAIStreamEvents
 	usage                       *OpenAIUsage
 	firstTokenMs                *int
 	responseID                  string
@@ -127,6 +128,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 	var firstTokenMs *int
 	var visibleAt, visibleFlushedAt time.Time
+	var eventTimes openAIStreamEvents
 	ttftMode := s.openAITTFTMode(ctx)
 	firstOutputProgressObserved := false
 	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
@@ -367,6 +369,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
 			visibleAt: visibleAt, visibleFlushedAt: visibleFlushedAt,
+			events:           eventTimes,
 			usage:            usage,
 			firstTokenMs:     firstTokenMs,
 			responseID:       responseID,
@@ -551,6 +554,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			eventTimes.observe(eventType, data)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true

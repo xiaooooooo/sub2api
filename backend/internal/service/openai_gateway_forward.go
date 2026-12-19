@@ -191,6 +191,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	originalBody := body
 	requestView := newOpenAIRequestView(body)
+	c.Set(openAIInboundCacheKey, strings.TrimSpace(requestView.PromptCacheKey) != "")
 	rememberOpenCodeInboundSessionFromView(c, requestView)
 	reqModel, reqStream, promptCacheKey := requestView.Model, requestView.Stream, requestView.PromptCacheKey
 	originalModel := reqModel
@@ -1182,6 +1183,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		upstreamStart := time.Now()
 		if reqStream {
 			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
+			timing.cacheProbeActive = cacheProbe != nil
 		}
 		// Snapshot the client-visible byte count before the attempt so the reset
 		// retry below can prove this attempt wrote nothing (keepalive comments are
@@ -1280,9 +1282,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			// Injection only changed the wire body. Retry the original bytes once
 			// on this account, retaining the same isolated session headers.
-			if !skipRelayCacheKey && c.GetBool(openAIRelayCacheKeyInjected) && rejectedRelayCacheKey(resp.StatusCode, respBody) && rejectedFieldRetryState.budget.take() {
-				skipRelayCacheKey = true
-				continue
+			if !skipRelayCacheKey && rejectedRelayCacheKey(resp.StatusCode, respBody) {
+				if timing != nil {
+					timing.cacheKeyRejected = true
+				}
+				if c.GetBool(openAIRelayCacheKeyInjected) && rejectedFieldRetryState.budget.take() {
+					skipRelayCacheKey = true
+					continue
+				}
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
@@ -1371,6 +1378,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if streamResult != nil {
 				timing.visibleAt, timing.flushedAt, timing.firstTokenMs = streamResult.visibleAt, streamResult.visibleFlushedAt, streamResult.firstTokenMs
+				timing.events = streamResult.events
 			}
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was

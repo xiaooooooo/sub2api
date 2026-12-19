@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	gocache "github.com/patrickmn/go-cache"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -37,6 +38,85 @@ type openAIOutputTiming struct {
 	shard                              atomic.Int32
 	visibleAt, flushedAt               time.Time
 	firstTokenMs                       *int
+	events                             openAIStreamEvents
+	cacheProbeActive, cacheKeyRejected bool
+}
+
+// These timestamps describe observed SSE events, not model compute time.
+// Only retain timestamps. Never copy payloads, identifiers or tool names into logs.
+type openAIStreamEvents struct {
+	first, reasoning, tool, text time.Time
+}
+
+func (e *openAIStreamEvents) observe(kind, data string) {
+	if kind == "" || kind == "ping" || kind == "keepalive" || data == "[DONE]" {
+		return
+	}
+	markFirstEvent(&e.first)
+	switch kind {
+	case "response.output_item.added", "response.output_item.done":
+		e.observeItem(gjson.Get(data, "item"))
+	case "response.completed", "response.done":
+		// Some relays only send a final snapshot.
+		if e.text.IsZero() || e.tool.IsZero() || e.reasoning.IsZero() {
+			gjson.Get(data, "response.output").ForEach(func(_, item gjson.Result) bool {
+				e.observeItem(item)
+				return true
+			})
+		}
+	case "response.reasoning_summary_part.added", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning_text.done", "response.reasoning_summary_text.done":
+		markFirstEvent(&e.reasoning)
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		markFirstEvent(&e.tool)
+	case "response.content_part.added", "response.content_part.done":
+		if e.text.IsZero() && gjson.Get(data, "part.type").String() == "output_text" && gjson.Get(data, "part.text").String() != "" {
+			e.text = time.Now()
+		}
+	case "response.output_text.delta", "response.output_text.done":
+		if e.text.IsZero() && openAIStreamDataStartsVisibleOutput(data, kind) {
+			e.text = time.Now()
+		}
+	}
+}
+
+func markFirstEvent(at *time.Time) {
+	if at.IsZero() {
+		*at = time.Now()
+	}
+}
+
+func (e *openAIStreamEvents) observeItem(item gjson.Result) {
+	switch item.Get("type").String() {
+	case "reasoning":
+		markFirstEvent(&e.reasoning)
+	case "function_call", "custom_tool_call", "web_search_call", "file_search_call", "computer_call", "code_interpreter_call", "mcp_call":
+		markFirstEvent(&e.tool)
+	case "message":
+		if e.text.IsZero() {
+			for _, part := range item.Get("content").Array() {
+				if part.Get("type").String() == "output_text" && part.Get("text").String() != "" {
+					e.text = time.Now()
+					break
+				}
+			}
+		}
+	}
+}
+
+// Decimal MB boundaries match the historical slow-write comparison.
+func openAIRequestSizeBucket(n int64) string {
+	switch {
+	case n < 0:
+		return "unknown"
+	case n < 1_000_000:
+		return "lt_1mb"
+	case n < 3_500_000:
+		return "1_to_3_5mb"
+	case n < 5_500_000:
+		return "3_5_to_5_5mb"
+	default:
+		return "ge_5_5mb"
+	}
 }
 
 type openAIConnSample struct {
@@ -124,6 +204,7 @@ func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Requ
 	t.firstDispatch = t.dispatch
 	if prior != nil {
 		t.firstDispatch = prior.firstDispatch
+		t.cacheKeyRejected = prior.cacheKeyRejected
 	}
 	trace := &httptrace.ClientTrace{
 		GetConn: func(_ string) {
@@ -185,6 +266,11 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	fields := []zap.Field{
 		zap.Int64("account_id", accountID), zap.Bool("passthrough", passthrough),
 		zap.Bool("relay_cache_key_injected", c.GetBool(openAIRelayCacheKeyInjected)),
+		zap.Bool("inbound_cache_key_present", c.GetBool(openAIInboundCacheKey)),
+		zap.String("relay_cache_decision", c.GetString(openAIRelayCacheDecision)),
+		zap.Bool("relay_cache_key_rejected", t.cacheKeyRejected),
+		zap.Bool("cache_probe_active", t.cacheProbeActive),
+		zap.String("request_size_bucket", openAIRequestSizeBucket(t.requestBytes)),
 		zap.Int64("request_bytes", t.requestBytes), zap.Int("upstream_status", t.status),
 		zap.String("upstream_protocol", t.protocol), zap.Int32("upstream_shard", t.shard.Load()),
 		zap.Int64("auth_ms", c.GetInt64(OpsAuthLatencyMsKey)),
@@ -202,6 +288,10 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		}
 	}
 	interval("headers_ms", t.dispatch, t.headersAt)
+	interval("headers_to_first_sse_ms", t.headersAt, t.events.first)
+	interval("headers_to_reasoning_ms", t.headersAt, t.events.reasoning)
+	interval("headers_to_tool_ms", t.headersAt, t.events.tool)
+	interval("headers_to_text_ms", t.headersAt, t.events.text)
 	if sample := t.conn.Load(); sample != nil {
 		fields = append(fields, zap.Bool("connection_reused", sample.reused))
 		if sample.id != "" {
@@ -216,6 +306,7 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		}
 		if written := sample.written.Load(); written != nil {
 			interval("write_request_ms", sample.acquired, *written)
+			fields = append(fields, zap.Bool("slow_write", written.Sub(sample.acquired) >= time.Second))
 			if first := sample.firstByte.Load(); first != nil {
 				interval("written_to_first_byte_ms", *written, *first)
 			}
@@ -235,6 +326,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	interval("headers_to_visible_ms", t.headersAt, t.visibleAt)
 	interval("visible_to_flush_ms", t.visibleAt, t.flushedAt)
 	interval("forward_to_flush_ms", start, t.flushedAt)
-	interval("handler_to_flush_ms", c.GetTime(OpenAIHandlerStartKey), t.flushedAt)
+	if started := c.GetTime(OpenAIHandlerStartKey); !started.IsZero() && !started.After(t.flushedAt) {
+		interval("handler_to_flush_ms", started, t.flushedAt)
+		fields = append(fields, zap.Bool("slow_visible_flush", t.flushedAt.Sub(started) >= 5*time.Second))
+	}
 	logger.FromContext(ctx).Info("openai.first_visible_output", fields...)
 }

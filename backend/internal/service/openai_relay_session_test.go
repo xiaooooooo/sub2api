@@ -70,6 +70,7 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 	require.NotEqual(t, id, gjson.GetBytes(wire, "prompt_cache_key").String())
 	explicit := []byte(`{"model":"gpt-5.4","prompt_cache_key":"client-key","input":"first"}`)
 	_, wire = build(1, explicit, false)
+	require.Equal(t, "existing", c.GetString(openAIRelayCacheDecision))
 	require.Equal(t, explicit, wire)
 	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	hdr, wire = build(1, body, true)
@@ -79,6 +80,7 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 	build(1, body, false)
 	require.True(t, c.GetBool(openAIRelayCacheKeyInjected))
 	_, wire = build(0, body, false)
+	require.Equal(t, "skipped", c.GetString(openAIRelayCacheDecision))
 	require.False(t, c.GetBool(openAIRelayCacheKeyInjected))
 	require.Equal(t, body, wire)
 	c.Request.URL.Path = "/v1/responses/compact"
@@ -110,6 +112,8 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		SetOpsLatencyMs(c, OpenAIAccountSlotMsKey, 37)
 		account := &Account{ID: 184, Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"api_key": "test", "base_url": "https://example.com/v1"}, Extra: map[string]any{"openai_passthrough": pass, "openai_responses_supported": true}}
 		data := ": heartbeat\n\n" + `data: {"type":"response.output_text.delta","delta":"private"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n"
+		data = `data: {"type":"response.output_item.added","item":{"type":"reasoning"}}` + "\n\n" +
+			`data: {"type":"response.function_call_arguments.delta","delta":"{}"}` + "\n\n" + data
 		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))}}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 		svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"example.com"}
@@ -123,12 +127,84 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
 		require.Equal(t, pass, fields["passthrough"])
+		require.Equal(t, false, fields["cache_probe_active"])
+		require.Equal(t, false, fields["inbound_cache_key_present"])
+		require.Equal(t, false, fields["relay_cache_key_rejected"])
+		if pass {
+			require.Equal(t, "preserved", fields["relay_cache_decision"])
+		} else {
+			require.Equal(t, "injected", fields["relay_cache_decision"])
+		}
+		for _, name := range []string{"headers_to_first_sse_ms", "headers_to_reasoning_ms", "headers_to_tool_ms", "headers_to_text_ms"} {
+			require.Contains(t, fields, name)
+		}
 		require.Equal(t, !pass, fields["relay_cache_key_injected"])
 		require.Equal(t, int64(*result.SchedulingTTFTMs()), fields["scheduling_ttft_ms"])
 		require.Equal(t, int64(37), fields["account_slot_ms"])
 		require.Contains(t, fields, "visible_to_flush_ms")
 		require.NotContains(t, fields, "connection_reused")
 	}
+}
+
+func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":true,"input":"first"}`)
+	c := newOpenAIRejectedFieldTestContext(body)
+	c.Set("api_key", &APIKey{ID: 42})
+	c.Request.Header.Set("session_id", "thread")
+	core, logs := observer.New(zap.InfoLevel)
+	ctx := logger.IntoContext(t.Context(), zap.New(core))
+	data := `data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n"
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(400, `{"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}`),
+		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))},
+	}}
+	svc := newOpenAIRejectedFieldTestService(upstream)
+	svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"compat.example"}
+	_, err := svc.Forward(ctx, c, newOpenAIRejectedFieldTestAccount(), body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 2)
+	entries := logs.FilterMessage("openai.first_visible_output").All()
+	require.Len(t, entries, 1)
+	fields := entries[0].ContextMap()
+	require.Equal(t, true, fields["relay_cache_key_rejected"])
+	require.Equal(t, false, fields["relay_cache_key_injected"])
+	require.Equal(t, "preserved", fields["relay_cache_decision"])
+}
+
+func TestOpenAIOutputTimingThresholds(t *testing.T) {
+	for size, bucket := range map[int64]string{-1: "unknown", 999999: "lt_1mb", 1000000: "1_to_3_5mb", 3500000: "3_5_to_5_5mb", 5500000: "ge_5_5mb"} {
+		require.Equal(t, bucket, openAIRequestSizeBucket(size))
+	}
+	start := time.Now()
+	for _, offset := range []time.Duration{-time.Millisecond, 0} {
+		core, logs := observer.New(zap.InfoLevel)
+		ctx := logger.IntoContext(t.Context(), zap.New(core))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set(OpenAIHandlerStartKey, start)
+		sample := &openAIConnSample{acquired: start}
+		written := start.Add(time.Second + offset)
+		sample.written.Store(&written)
+		timing := &openAIOutputTiming{flushedAt: start.Add(5*time.Second + offset)}
+		timing.conn.Store(sample)
+		timing.log(ctx, c, 42, start, false)
+		fields := logs.All()[0].ContextMap()
+		require.Equal(t, offset == 0, fields["slow_write"])
+		require.Equal(t, offset == 0, fields["slow_visible_flush"])
+	}
+}
+
+func TestOpenAIOutputTimingFirstEvent(t *testing.T) {
+	var events openAIStreamEvents
+	events.observe("keepalive", "{}")
+	require.True(t, events.first.IsZero())
+	events.observe("response.output_text.delta", `{"delta":""}`)
+	require.True(t, events.text.IsZero())
+	events.observe("response.completed", `{"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}`)
+	firstText := events.text
+	require.False(t, firstText.IsZero())
+	events.observe("response.output_text.delta", `{"delta":"later"}`)
+	require.Equal(t, firstText, events.text)
 }
 
 func TestOpenAIOutputTimingSchedulingTTFT(t *testing.T) {
@@ -237,8 +313,8 @@ func TestOpenAIOutputTimingShardTrace(t *testing.T) {
 
 func TestOpenAIOutputTimingWriteBeforeHeaders(t *testing.T) {
 	conn, peer := net.Pipe()
-	defer conn.Close()
-	defer peer.Close()
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)

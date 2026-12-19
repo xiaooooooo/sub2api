@@ -81,7 +81,8 @@ func upstreamRejectedGzip(resp *http.Response) bool {
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		probe := &http.Response{Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(body))}
 		decompressResponseBody(probe)
-		defer probe.Body.Close()
+		// The probe owns an in-memory copy, independent of the live response.
+		defer func() { _ = probe.Body.Close() }()
 		if probe.Header.Get("Content-Encoding") != "" {
 			return false
 		}

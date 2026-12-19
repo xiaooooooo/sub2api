@@ -104,7 +104,7 @@ func TestUpstreamGzipEncodedErrors(t *testing.T) {
 			req.Header.Set("Accept-Encoding", "gzip")
 			resp, err := svc.httpClientWithGzip(&http.Client{Transport: base}).Do(req)
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			t.Cleanup(func() { require.NoError(t, resp.Body.Close()) })
 			_, remembered := svc.gzipUnsupported.Get(gzipOrigin(req))
 			require.Equal(t, tc.retry, remembered)
 			if tc.retry {
