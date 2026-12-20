@@ -16,8 +16,9 @@ func TestChunkedSlotLoads(t *testing.T) {
 	now := time.Now()
 	mr.SetTime(now)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
-	c := NewConcurrencyCache(rdb, 1, 60).(*concurrencyCache)
+	defer func() { require.NoError(t, rdb.Close()) }()
+	c, ok := NewConcurrencyCache(rdb, 1, 60).(*concurrencyCache)
+	require.True(t, ok)
 	ctx := t.Context()
 	var accounts []service.AccountWithConcurrency
 	var users []service.UserWithConcurrency

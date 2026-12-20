@@ -112,7 +112,8 @@ func continuationText(item gjson.Result) (string, bool) {
 	if content.IsArray() && content.Get("#").Int() == 1 {
 		part := content.Get("0")
 		kind := part.Get("type").Str
-		if len(part.Map()) != 2 || (kind != "input_text" && !(kind == "output_text" && item.Get("role").Str == "assistant")) {
+		assistantText := kind == "output_text" && item.Get("role").Str == "assistant"
+		if len(part.Map()) != 2 || (kind != "input_text" && !assistantText) {
 			return "", false
 		}
 		content = part.Get("text")
@@ -181,7 +182,7 @@ func (s *OpenAIGatewayService) continuationBody(c *gin.Context, account *Account
 		if i == n-2 && i > 0 && item.Get("role").Str == "assistant" {
 			lookup = continuationDigest(state.scope, h.Sum(nil), text)
 		}
-		h.Write([]byte(item.Raw))
+		_, _ = h.Write([]byte(item.Raw))
 	}
 	state.prefix = string(h.Sum(nil))
 	if lookup == "" {
@@ -191,7 +192,10 @@ func (s *OpenAIGatewayService) continuationBody(c *gin.Context, account *Account
 	if !hit {
 		return body
 	}
-	binding := cached.(openAICompatSessionResponseBinding)
+	binding, ok := cached.(openAICompatSessionResponseBinding)
+	if !ok || !continuationResponseID.MatchString(binding.ResponseID) {
+		return body
+	}
 	delta, err := sjson.SetRawBytes(body, "input", []byte("["+items[n-1].Raw+"]"))
 	if err != nil {
 		return body

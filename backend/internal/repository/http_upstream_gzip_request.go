@@ -196,7 +196,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	if err != nil {
 		return req
 	}
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)

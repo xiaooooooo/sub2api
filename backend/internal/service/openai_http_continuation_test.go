@@ -117,7 +117,8 @@ func TestHTTPContinuationForward(t *testing.T) {
 func TestRecentOpenAIOverload(t *testing.T) {
 	defer resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, rateLimitService: newOpenAIAdvancedSchedulerRateLimitService("true")}
-	scheduler := svc.getOpenAIAccountScheduler(t.Context()).(*defaultOpenAIAccountScheduler)
+	scheduler, ok := svc.getOpenAIAccountScheduler(t.Context()).(*defaultOpenAIAccountScheduler)
+	require.True(t, ok)
 	cfg := openAIStickyEscapeConfig{enabled: true, errorRate: 1}
 	stat := scheduler.stats.loadOrCreate(4)
 	account := &Account{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}

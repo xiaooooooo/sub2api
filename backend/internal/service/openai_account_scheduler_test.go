@@ -3819,7 +3819,8 @@ func TestOpenAIStreamScheduleComparableLatency(t *testing.T) {
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1
 	svc := &OpenAIGatewayService{cfg: cfg, rateLimitService: newOpenAIAdvancedSchedulerRateLimitService("true")}
 	ctx := WithOpenAIStreamRequestSize(t.Context(), 6_000_000)
-	scheduler := svc.getOpenAIAccountScheduler(ctx).(*defaultOpenAIAccountScheduler)
+	scheduler, ok := svc.getOpenAIAccountScheduler(ctx).(*defaultOpenAIAccountScheduler)
+	require.True(t, ok)
 	accounts := []*Account{
 		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
 		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},

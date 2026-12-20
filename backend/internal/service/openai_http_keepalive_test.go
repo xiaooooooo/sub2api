@@ -33,7 +33,9 @@ func TestHTTPHeaderKeepalive(t *testing.T) {
 				raw, active := c.Get(openAICompactSSEKeepaliveKey)
 				require.Equal(t, mode == "late" || mode == "fast", active)
 				if mode == "late" {
-					require.True(t, raw.(*openAICompactSSEKeepalive).beat())
+					heartbeat, ok := raw.(*openAICompactSSEKeepalive)
+					require.True(t, ok)
+					require.True(t, heartbeat.beat())
 					require.True(t, rec.Flushed)
 				}
 			}}

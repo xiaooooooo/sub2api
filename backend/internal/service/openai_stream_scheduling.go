@@ -69,12 +69,13 @@ func (s *openAIAccountRuntimeStats) applyComparableStreamTimes(ctx context.Conte
 	var model string
 	var fastest, slowest int
 	for i, candidate := range candidates {
-		value, ok := s.accounts.Load(candidate.account.ID)
-		if !ok || candidate.slowTTFT {
+		value, _ := s.accounts.Load(candidate.account.ID)
+		stat, _ := value.(*openAIAccountRuntimeStat)
+		if stat == nil || candidate.slowTTFT {
 			continue
 		}
 		upstream := canonicalOpenAIAccountSchedulingModel(candidate.account, req.RequestedModel)
-		ms := value.(*openAIAccountRuntimeStat).streams.median(upstream, bucket, now)
+		ms := stat.streams.median(upstream, bucket, now)
 		if ms == 0 {
 			continue
 		}
