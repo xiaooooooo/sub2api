@@ -1293,7 +1293,7 @@ func (s *httpUpstreamService) recordOpenAIHTTP2Failure(profile service.HTTPUpstr
 	settings := s.resolveOpenAIHTTP2Settings()
 	direct := strings.HasPrefix(proxyKey, "direct:") && s.directH2FallbackEnabled()
 	proxy := isHTTPProxyKey(proxyKey) && settings.allowProxyFallbackToHTTP1
-	if !(direct || proxy) || !isOpenAIHTTP2CompatibilityError(err) {
+	if (!direct && !proxy) || !isOpenAIHTTP2CompatibilityError(err) {
 		return
 	}
 	state := s.getOrCreateOpenAIHTTP2FallbackState(proxyKey)

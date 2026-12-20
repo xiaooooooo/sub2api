@@ -55,7 +55,7 @@ func TestProbeUpstreamCompatibility(t *testing.T) {
 				if compressed {
 					gz, err := gzip.NewReader(req.Body)
 					require.NoError(t, err)
-					defer gz.Close()
+					defer func() { require.NoError(t, gz.Close()) }()
 					reader = gz
 				}
 				data, err := io.ReadAll(reader)

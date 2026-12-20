@@ -35,24 +35,24 @@ type probeReply struct {
 
 func (s *AccountTestService) ProbeUpstreamCompatibility(ctx context.Context, id int64, model string) (*UpstreamCompatibility, error) {
 	if model == "" || len(model) > 256 || strings.ContainsAny(model, "?#@*,，\\") || strings.IndexFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-		return nil, errors.New("Invalid upstream model")
+		return nil, errors.New("invalid upstream model")
 	}
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil || account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey || account.IsCredentialShadow() || account.GetOpenAIProtocolAPIKey() == "" {
-		return nil, errors.New("An OpenAI API key account is required")
+		return nil, errors.New("an OpenAI API key account is required")
 	}
 	base, err := s.validateUpstreamBaseURL(account.GetOpenAIBaseURL())
 	if err != nil {
-		return nil, errors.New("Invalid upstream address")
+		return nil, errors.New("invalid upstream address")
 	}
 	endpoint, err := url.Parse(buildOpenAIResponsesURLForPlatform(account.Platform, base))
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
-		return nil, errors.New("An HTTPS upstream is required")
+		return nil, errors.New("an HTTPS upstream is required")
 	}
 	proxy := ""
 	if account.ProxyID != nil {
 		if account.Proxy == nil {
-			return nil, errors.New("Account proxy unavailable")
+			return nil, errors.New("account proxy unavailable")
 		}
 		proxy = account.Proxy.URL()
 	}
@@ -61,7 +61,7 @@ func (s *AccountTestService) ProbeUpstreamCompatibility(ctx context.Context, id 
 	defer cancel()
 	var random [24]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return nil, errors.New("Test data unavailable")
+		return nil, errors.New("test data unavailable")
 	}
 	token := hex.EncodeToString(random[:8])
 	session := hex.EncodeToString(random[8:16])
@@ -93,7 +93,7 @@ func (s *AccountTestService) ProbeUpstreamCompatibility(ctx context.Context, id 
 			}
 			return probeReply{status: "network"}
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		return readProbeReply(resp)
 	}
 	first := run("Remember the code "+token+" for my next question. Reply only READY.", "", false)

@@ -135,7 +135,8 @@ func TestDirectHTTP2Fallback(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIHTTP2.Enabled = true
 	cfg.Gateway.OpenAITransportHosts = []string{"relay.test=http2/2", "legacy.test=http1"}
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(t, ok)
 	const profile = service.HTTPUpstreamProfileOpenAI
 	get := func(host string, p service.HTTPUpstreamProfile) *upstreamClientEntry {
 		entry, err := svc.getClientEntryForURL("", 1, 4, p, false, false, &url.URL{Scheme: "https", Host: host})
