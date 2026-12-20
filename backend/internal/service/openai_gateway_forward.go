@@ -1503,6 +1503,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			firstVisibleMs:                timing.firstVisibleMs(),
 			streamTiming:                  timing.streamTiming(c),
 		}
+		if cacheProbe != nil && forwardResult.streamTiming != nil {
+			forwardResult.streamTiming.CacheReadDrop = cacheProbe.readDrop
+		}
 		if imageCount > 0 {
 			forwardResult.ImageCount = imageCount
 			forwardResult.ImageSize = imageSizeTier

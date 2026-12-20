@@ -207,6 +207,29 @@ describe('admin UsageTable tooltip', () => {
       global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
     })
     expect(wrapper.findAll('details dd').map(cell => cell.text())).toEqual(['0ms', '4.62s', '5.59s'])
+    expect(wrapper.find('[data-testid="cache-samples"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('counts only comparable cache reads and shows measured events including zero', () => {
+    const timing = { write_request_ms: 40, written_to_first_byte_ms: 80, handler_to_flush_ms: 240 }
+    const rows = [
+      { cache_key_decision: 'existing', headers_to_first_sse_ms: 0, headers_to_visible_ms: 90, visible_to_flush_ms: 1 },
+      { cache_key_decision: 'injected', cache_read_drop: false },
+      { cache_key_decision: 'rejected', cache_read_drop: true }
+    ].map((sample, index) => ({ ...baseImageRow, request_id: String(index), image_count: 0, stream: true, stream_timing: { ...timing, ...sample } }))
+    const wrapper = mount(UsageTable, {
+      props: { data: [baseImageRow, ...rows], columns: [{ key: 'latency', label: 'Latency' }] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const summary = wrapper.get('[data-testid="cache-samples"]').text()
+    expect(summary).toContain('cacheSamples 3')
+    expect(summary).toContain('injected 1')
+    expect(summary).toContain('rejected 1')
+    expect(summary).toContain('cacheDrops 1 / 2')
+    expect(wrapper.get('details').findAll('dd').map(cell => cell.text())).toEqual([
+      '40ms', '80ms', '0ms', '90ms', '1ms', '240ms', 'admin.usage.cacheDecisions.existing'
+    ])
     wrapper.unmount()
   })
 

@@ -16,6 +16,19 @@
         {{ ipGeoBatchLoading ? t('usage.ipGeo.batchFetching') : t('usage.ipGeo.batchFetch') }}
       </button>
     </div>
+    <div
+      v-if="cacheStats.total"
+      class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-gray-200 px-4 py-2 text-xs tabular-nums text-gray-600 dark:border-dark-700 dark:text-gray-300"
+      :title="t('admin.usage.cacheSampleHint')"
+      data-testid="cache-samples"
+    >
+      <span>{{ t('admin.usage.cacheSamples') }} {{ cacheStats.total }}</span>
+      <span>{{ t('admin.usage.cacheDecisions.existing') }} {{ cacheStats.existing }}</span>
+      <span>{{ t('admin.usage.cacheDecisions.injected') }} {{ cacheStats.injected }}</span>
+      <span>{{ t('admin.usage.cacheDecisions.rejected') }} {{ cacheStats.rejected }}</span>
+      <span v-if="cacheStats.other">{{ t('admin.usage.cacheOther') }} {{ cacheStats.other }}</span>
+      <span v-if="cacheStats.compared">{{ t('admin.usage.cacheDrops') }} {{ cacheStats.drops }} / {{ cacheStats.compared }}</span>
+    </div>
     <div class="overflow-auto">
       <DataTable
         :columns="columns"
@@ -285,9 +298,22 @@
                   <dd>{{ formatDuration(row.stream_timing.write_request_ms) }}</dd>
                   <dt>{{ t('admin.usage.upstreamWait') }}</dt>
                   <dd>{{ formatDuration(row.stream_timing.written_to_first_byte_ms) }}</dd>
+                  <template v-for="(label, field) in eventLabels" :key="field">
+                    <template v-if="row.stream_timing[field] != null">
+                      <dt>{{ t(label) }}</dt>
+                      <dd>{{ formatDuration(row.stream_timing[field]) }}</dd>
+                    </template>
+                  </template>
                   <dt>{{ t('admin.usage.visibleFlush') }}</dt>
                   <dd>{{ formatDuration(row.stream_timing.handler_to_flush_ms) }}</dd>
+                  <template v-if="row.stream_timing.cache_key_decision">
+                    <dt>{{ t('admin.usage.cacheDecision') }}</dt>
+                    <dd>{{ t('admin.usage.cacheDecisions.' + row.stream_timing.cache_key_decision) }}</dd>
+                  </template>
                 </dl>
+                <span v-if="row.stream_timing.cache_read_drop" class="text-amber-700 dark:text-amber-400">
+                  {{ t('admin.usage.cacheReadDrop') }}
+                </span>
               </details>
             </div>
           </div>
@@ -676,6 +702,31 @@ const showUpstreamEndpoint = props.showUpstreamEndpoint
 const ipGeoBatchLoading = ref(false)
 
 const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 'ip_address'))
+
+const eventLabels = {
+  headers_to_first_sse_ms: 'admin.usage.headersToFirstSSE',
+  headers_to_reasoning_ms: 'admin.usage.headersToReasoning',
+  headers_to_visible_ms: 'admin.usage.headersToVisible',
+  visible_to_flush_ms: 'admin.usage.visibleToFlush'
+} as const
+
+const cacheStats = computed(() => {
+  const stats = { total: 0, existing: 0, injected: 0, rejected: 0, other: 0, compared: 0, drops: 0 }
+  for (const { stream_timing: timing } of props.data) {
+    if (!timing) continue
+    const decision = timing.cache_key_decision
+    if (decision) {
+      stats.total++
+      if (decision === 'existing' || decision === 'injected' || decision === 'rejected') stats[decision]++
+      else stats.other++
+    }
+    if (timing.cache_read_drop != null) {
+      stats.compared++
+      if (timing.cache_read_drop) stats.drops++
+    }
+  }
+  return stats
+})
 
 function formatCacheHitRate(row: AdminUsageLog): string {
   const cacheReadTokens = row.cache_read_tokens ?? 0

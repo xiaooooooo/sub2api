@@ -152,6 +152,7 @@ func TestOpenAICacheDiagnosticIsolation(t *testing.T) {
 	high := &OpenAIUsage{InputTokens: 20000, CacheReadInputTokens: 18000}
 	low := &OpenAIUsage{InputTokens: 21000, CacheReadInputTokens: 3000}
 	require.False(t, h.record(first, high))
+	require.Nil(t, first.readDrop)
 	key.ID = 2
 	require.False(t, h.record(begin(), low))
 	key.ID = 1
@@ -164,12 +165,16 @@ func TestOpenAICacheDiagnosticIsolation(t *testing.T) {
 	stale.current.started = first.current.started
 	newer.current.started = first.current.started
 	require.True(t, h.record(newer, low))
+	require.True(t, *newer.readDrop)
 	require.False(t, h.record(stale, high))
+	require.Nil(t, stale.readDrop)
 	require.Equal(t, 3000, begin().prior.cached)
 	later := begin()
 	later.current.started = newer.current.started.Add(time.Minute)
 	require.False(t, h.record(later, high))
+	require.False(t, *later.readDrop)
 	expired := begin()
 	expired.current.started = later.current.started.Add(6 * time.Minute)
 	require.False(t, h.record(expired, low))
+	require.Nil(t, expired.readDrop)
 }

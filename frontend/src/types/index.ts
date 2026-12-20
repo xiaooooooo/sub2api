@@ -1922,7 +1922,13 @@ export interface AdminUsageLog extends UsageLog {
   stream_timing?: {
     write_request_ms: number
     written_to_first_byte_ms: number
+    headers_to_first_sse_ms?: number
+    headers_to_reasoning_ms?: number
+    headers_to_visible_ms?: number
+    visible_to_flush_ms?: number
     handler_to_flush_ms: number
+    cache_key_decision?: string
+    cache_read_drop?: boolean
   }
   upstream_model?: string | null
   upstream_reasoning_effort?: string | null

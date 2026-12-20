@@ -352,11 +352,14 @@ func TestOpenAIOutputTimingTrace(t *testing.T) {
 	trace.WroteRequest(httptrace.WroteRequestInfo{})
 	trace.GotFirstResponseByte()
 	timing.response(&http.Response{StatusCode: 503}, time.Now())
+	c.Set(OpenAIScheduleDecisionKey, OpenAIAccountScheduleDecision{Layer: "session_sticky", StickySessionHit: true})
 	timing.log(ctx, c, 42, start, false)
 	require.Empty(t, logs.FilterMessage("openai.first_visible_output").All())
 	entries := logs.FilterMessage("openai.stream_without_visible_flush").All()
 	require.Len(t, entries, 1)
 	fields := entries[0].ContextMap()
+	require.Equal(t, "session_sticky", fields["schedule_layer"])
+	require.Equal(t, true, fields["sticky_session_hit"])
 	require.Equal(t, true, fields["connection_reused"])
 	require.Contains(t, fields, "pre_connection_ms")
 	require.Contains(t, fields, "connection_ms")
@@ -381,8 +384,20 @@ func TestOpenAIOutputTimingAdminUsage(t *testing.T) {
 	require.Nil(t, timing.streamTiming(c))
 	first := start.Add(4883 * time.Millisecond)
 	conn.firstByte.Store(&first)
+	require.Nil(t, timing.streamTiming(c).HeadersToReasoningMs)
+	timing.events.first = timing.headersAt
+	timing.events.reasoning = timing.headersAt.Add(23 * time.Millisecond)
+	c.Set(openAIRelayCacheDecision, "injected")
 	got := timing.streamTiming(c)
-	require.Equal(t, &OpenAIStreamTiming{WriteRequestMs: 64, WrittenToFirstByteMs: 4619, HandlerToFlushMs: 5586}, got)
+	firstSSE, reasoning := int64(0), int64(23)
+	require.Equal(t, &OpenAIStreamTiming{
+		WriteRequestMs: 64, WrittenToFirstByteMs: 4619, HandlerToFlushMs: 5586,
+		HeadersToFirstSSEMs: &firstSSE, HeadersToReasoningMs: &reasoning,
+		HeadersToVisibleMs: 584, VisibleToFlushMs: 2, CacheKeyDecision: "injected",
+	}, got)
+	timing.cacheKeyRejected = true
+	c.Set(openAIRelayCacheDecision, "preserved")
+	require.Equal(t, "rejected", timing.streamTiming(c).CacheKeyDecision)
 
 	repo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billing := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
@@ -394,7 +409,8 @@ func TestOpenAIOutputTimingAdminUsage(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, repo.lastLog)
 	row := *repo.lastLog
-	row.CreatedAt = row.CreatedAt.Truncate(time.Microsecond).UTC()
+	require.Zero(t, row.CreatedAt.Nanosecond()%1000)
+	row.CreatedAt = row.CreatedAt.Round(time.Microsecond).UTC()
 	require.Equal(t, got, row.RecentStreamTiming())
 	row.APIKeyID++
 	require.Nil(t, row.RecentStreamTiming())

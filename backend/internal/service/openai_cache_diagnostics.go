@@ -142,6 +142,7 @@ type cacheDiagnostic struct {
 	scope                 cacheDiagnosticScope
 	prior, current        cacheDiagnosticSample
 	inChanged, outChanged bool
+	readDrop              *bool // nil if there was no comparable baseline
 }
 
 func (h *cacheDiagnosticHistory) begin(c *gin.Context, account *Account, body []byte) *cacheDiagnostic {
@@ -197,7 +198,12 @@ func (h *cacheDiagnosticHistory) record(d *cacheDiagnostic, usage *OpenAIUsage) 
 		delete(h.entries, oldest)
 	}
 	h.entries[d.scope] = d.current
-	return found && latest.sequence == d.prior.sequence && d.current.started.Sub(latest.started) <= 5*time.Minute && latest.cached-d.current.cached >= 5000
+	if !found || latest.sequence != d.prior.sequence || d.current.started.Sub(latest.started) > 5*time.Minute {
+		return false
+	}
+	dropped := latest.cached-d.current.cached >= 5000
+	d.readDrop = &dropped
+	return dropped
 }
 
 func (d *cacheDiagnostic) logDrop(ctx context.Context) {

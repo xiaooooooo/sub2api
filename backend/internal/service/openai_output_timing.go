@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	OpenAIHandlerStartKey  = "openai_handler_start"
-	OpenAIBodyReadMsKey    = "openai_body_read_ms"
-	OpenAIUserSlotMsKey    = "openai_user_slot_ms"
-	OpenAISelectionMsKey   = "openai_selection_ms"
-	OpenAIAccountSlotMsKey = "openai_account_slot_ms"
+	OpenAIHandlerStartKey     = "openai_handler_start"
+	OpenAIBodyReadMsKey       = "openai_body_read_ms"
+	OpenAIUserSlotMsKey       = "openai_user_slot_ms"
+	OpenAISelectionMsKey      = "openai_selection_ms"
+	OpenAIScheduleDecisionKey = "openai_schedule_decision"
+	OpenAIAccountSlotMsKey    = "openai_account_slot_ms"
 )
 
 // Trace callbacks can outlive RoundTrip. Each attempt gets a fresh trace.
@@ -250,12 +251,18 @@ func (t *openAIOutputTiming) firstVisibleMs() *int {
 	return &ms
 }
 
-// Only expose complete intervals from the final HTTP attempt. HandlerToFlushMs
-// includes routing and waiting and must not be added to the other two fields.
+// OpenAIStreamTiming reports final-attempt intervals alongside end-to-end
+// gateway time. Event times share the same origin and are not additive.
 type OpenAIStreamTiming struct {
-	WriteRequestMs       int64 `json:"write_request_ms"`
-	WrittenToFirstByteMs int64 `json:"written_to_first_byte_ms"`
-	HandlerToFlushMs     int64 `json:"handler_to_flush_ms"`
+	WriteRequestMs       int64  `json:"write_request_ms"`
+	WrittenToFirstByteMs int64  `json:"written_to_first_byte_ms"`
+	HeadersToFirstSSEMs  *int64 `json:"headers_to_first_sse_ms,omitempty"`
+	HeadersToReasoningMs *int64 `json:"headers_to_reasoning_ms,omitempty"`
+	HeadersToVisibleMs   int64  `json:"headers_to_visible_ms"`
+	VisibleToFlushMs     int64  `json:"visible_to_flush_ms"`
+	HandlerToFlushMs     int64  `json:"handler_to_flush_ms"`
+	CacheKeyDecision     string `json:"cache_key_decision,omitempty"`
+	CacheReadDrop        *bool  `json:"cache_read_drop,omitempty"`
 }
 
 func (t *openAIOutputTiming) streamTiming(c *gin.Context) *OpenAIStreamTiming {
@@ -272,10 +279,26 @@ func (t *openAIOutputTiming) streamTiming(c *gin.Context) *OpenAIStreamTiming {
 	if first.After(t.headersAt) {
 		return nil
 	}
+	eventMs := func(at time.Time) *int64 {
+		if at.Before(t.headersAt) {
+			return nil
+		}
+		ms := at.Sub(t.headersAt).Milliseconds()
+		return &ms
+	}
+	decision := c.GetString(openAIRelayCacheDecision)
+	if t.cacheKeyRejected {
+		decision = "rejected"
+	}
 	return &OpenAIStreamTiming{
 		WriteRequestMs:       write.Milliseconds(),
 		WrittenToFirstByteMs: first.Sub(sample.acquired.Add(write)).Milliseconds(),
+		HeadersToFirstSSEMs:  eventMs(t.events.first),
+		HeadersToReasoningMs: eventMs(t.events.reasoning),
+		HeadersToVisibleMs:   t.visibleAt.Sub(t.headersAt).Milliseconds(),
+		VisibleToFlushMs:     t.flushedAt.Sub(t.visibleAt).Milliseconds(),
 		HandlerToFlushMs:     t.flushedAt.Sub(start).Milliseconds(),
+		CacheKeyDecision:     decision,
 	}
 }
 
@@ -310,6 +333,15 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		zap.Int64("account_slot_ms", c.GetInt64(OpenAIAccountSlotMsKey)),
 		zap.Int64("prepare_ms", t.firstDispatch.Sub(start).Milliseconds()),
 		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
+	}
+	value, _ := c.Get(OpenAIScheduleDecisionKey)
+	if decision, ok := value.(OpenAIAccountScheduleDecision); ok {
+		fields = append(fields,
+			zap.String("schedule_layer", decision.Layer),
+			zap.Bool("sticky_session_hit", decision.StickySessionHit),
+			zap.Bool("sticky_previous_hit", decision.StickyPreviousHit),
+			zap.Int("candidate_count", decision.CandidateCount),
+		)
 	}
 	interval := func(name string, from, to time.Time) {
 		if !from.IsZero() && !to.Before(from) {
