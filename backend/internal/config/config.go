@@ -69,6 +69,8 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
 type Config struct {
+	gatewayLive *atomic.Pointer[GatewayTuning] `mapstructure:"-" json:"-" yaml:"-"`
+
 	Server                  ServerConfig                  `mapstructure:"server"`
 	Log                     LogConfig                     `mapstructure:"log"`
 	CORS                    CORSConfig                    `mapstructure:"cors"`
@@ -2082,6 +2084,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		return nil, fmt.Errorf("security.forwarded_client_ip_headers: %w", err)
 	}
 	cfg.Security.ForwardedClientIPHeaders = forwardedClientIPHeaders
+	cfg.gatewayLive = &atomic.Pointer[GatewayTuning]{}
 	cfg.SetForwardedClientIPSettings(cfg.Security.TrustForwardedIPForAPIKeyACL, forwardedClientIPHeaders)
 	cfg.Log.Level = strings.ToLower(strings.TrimSpace(cfg.Log.Level))
 	cfg.Log.Format = strings.ToLower(strings.TrimSpace(cfg.Log.Format))
@@ -2577,7 +2580,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
 	viper.SetDefault("gateway.openai_relay_session_hosts", []string{})
 	viper.SetDefault("gateway.openai_http_continuation_targets", []string{})
-	viper.SetDefault("gateway.openai_header_keepalive", false)
+	viper.SetDefault("gateway.openai_header_keepalive", true)
 	viper.SetDefault("gateway.openai_http_key_concurrency", 0)
 	viper.SetDefault("gateway.openai_transport_hosts", []string{})
 	viper.SetDefault("gateway.upstream_gzip_auto", false)

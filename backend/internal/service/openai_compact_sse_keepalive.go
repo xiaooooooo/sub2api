@@ -79,8 +79,8 @@ func StartOpenAICompactSSEKeepalive(c *gin.Context, interval time.Duration) func
 // A heartbeat commits HTTP 200. Only explicitly enabled streaming requests
 // can opt into reporting subsequent upstream errors as SSE failure events.
 func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, stream bool, req *http.Request, proxy string, account *Account) (*http.Response, error) {
-	if stream && s.cfg != nil && s.cfg.Gateway.OpenAIHeaderKeepalive && c != nil && c.Request != nil && c.Request.URL.Path == "/v1/responses" && !openAICompactClientWantsStream(c) && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
-		defer startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)()
+	if stream && s.cfg != nil && s.cfg.Tuning().HeaderKeepalive && c != nil && c.Request != nil && c.Request.URL.Path == "/v1/responses" && !openAICompactClientWantsStream(c) && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
+		defer startOpenAISSEKeepalive(c, time.Duration(s.cfg.Tuning().Heartbeat)*time.Second)()
 	}
 	return s.doOpenAIUpstream(req, proxy, account)
 }

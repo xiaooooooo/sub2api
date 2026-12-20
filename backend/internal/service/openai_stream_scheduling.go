@@ -37,13 +37,13 @@ func (h *openAIStreamHistory) add(model, bucket string, ms int, at time.Time) {
 
 // A fast header or heartbeat should never outrank faster usable output.
 // Median of three limits the influence of one cold start or transient spike.
-func (h *openAIStreamHistory) median(model, bucket string, now time.Time) int {
+func (h *openAIStreamHistory) median(model, bucket string, now time.Time, ttl time.Duration) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var samples [3]int
 	n := 0
 	for _, obs := range h.recent {
-		if obs.model != model || obs.bucket != bucket || now.Sub(obs.at) >= openAITTFTSampleTTL {
+		if obs.model != model || obs.bucket != bucket || now.Sub(obs.at) >= ttl {
 			continue
 		}
 		samples[n] = obs.ms
@@ -75,7 +75,7 @@ func (s *openAIAccountRuntimeStats) applyComparableStreamTimes(ctx context.Conte
 			continue
 		}
 		upstream := canonicalOpenAIAccountSchedulingModel(candidate.account, req.RequestedModel)
-		ms := stat.streams.median(upstream, bucket, now)
+		ms := stat.streams.median(upstream, bucket, now, s.sampleTTL())
 		if ms == 0 {
 			continue
 		}

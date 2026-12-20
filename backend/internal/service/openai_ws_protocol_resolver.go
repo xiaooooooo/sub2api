@@ -50,7 +50,7 @@ func (r *defaultOpenAIWSProtocolResolver) Resolve(account *Account) OpenAIWSProt
 	}
 
 	wsCfg := r.cfg.Gateway.OpenAIWS
-	if wsCfg.ForceHTTP {
+	if r.cfg.Tuning().ForceHTTP {
 		return openAIWSHTTPDecision("global_force_http")
 	}
 	if !wsCfg.Enabled {
@@ -67,7 +67,7 @@ func (r *defaultOpenAIWSProtocolResolver) Resolve(account *Account) OpenAIWSProt
 	} else {
 		return openAIWSHTTPDecision("unknown_auth_type")
 	}
-	if wsCfg.ModeRouterV2Enabled {
+	if r.cfg.Tuning().WSRouter {
 		mode := account.ResolveOpenAIResponsesWebSocketV2Mode(wsCfg.IngressModeDefault)
 		switch mode {
 		case OpenAIWSIngressModeOff:

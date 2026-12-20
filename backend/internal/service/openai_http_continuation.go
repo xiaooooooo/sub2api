@@ -71,7 +71,7 @@ func currentContinuation(c *gin.Context) *httpContinuation {
 }
 
 func (s *OpenAIGatewayService) beginHTTPContinuation(c *gin.Context, account *Account, stream bool) func() {
-	if !stream || s.cfg == nil || len(s.cfg.Gateway.OpenAIHTTPContinuationTargets) == 0 ||
+	if !stream || s.cfg == nil || !s.cfg.Tuning().IncrementalEnabled ||
 		account.Type != AccountTypeAPIKey || account.ID <= 0 || c == nil || c.Request == nil ||
 		c.Request.URL.Path != "/v1/responses" || GetOpenAIClientTransport(c) != OpenAIClientTransportHTTP {
 		return func() {}
@@ -143,7 +143,8 @@ func (s *OpenAIGatewayService) continuationBody(c *gin.Context, account *Account
 	}
 	obj := gjson.ParseBytes(body)
 	model := obj.Get("model").Str
-	if model == "" || !slices.Contains(s.cfg.Gateway.OpenAIHTTPContinuationTargets, strings.ToLower(u.Host)+"/"+model) || obj.Get("store").Type != gjson.False || obj.Get("stream").Type != gjson.True {
+	tuning := s.cfg.Tuning()
+	if !tuning.IncrementalEnabled || model == "" || !slices.Contains(tuning.IncrementalTargets, strings.ToLower(u.Host)+"/"+model) || obj.Get("store").Type != gjson.False || obj.Get("stream").Type != gjson.True {
 		return body
 	}
 	options := map[string]string{}

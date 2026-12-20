@@ -24,7 +24,7 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 		c.Set(openAIRelayCacheKeyInjected, false)
 		c.Set(openAIRelayCacheDecision, "skipped")
 	}
-	if s == nil || s.cfg == nil || len(s.cfg.Gateway.OpenAIRelaySessionHosts) == 0 || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+	if s == nil || s.cfg == nil || !s.cfg.Tuning().CacheEnabled || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
 		return body, ""
 	}
 	apiKeyID := getAPIKeyIDFromContext(c)
@@ -35,7 +35,7 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	if err != nil || !isCustomOpenAITierEndpoint(target) || !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
 		return body, ""
 	}
-	for _, host := range s.cfg.Gateway.OpenAIRelaySessionHosts {
+	for _, host := range s.cfg.Tuning().CacheHosts {
 		if strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname()) {
 			updated, id, decision := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, preserveBody)
 			c.Set(openAIRelayCacheKeyInjected, decision == "injected")

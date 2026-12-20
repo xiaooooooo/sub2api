@@ -3883,7 +3883,7 @@ func TestOpenAIStreamScheduleExpiry(t *testing.T) {
 	h.add("model", "lt_1mb", 300, now.Add(-openAITTFTSampleTTL))
 	h.add("model", "lt_1mb", 400, now)
 	h.add("model", "lt_1mb", 500, now)
-	require.Zero(t, h.median("model", "lt_1mb", now))
+	require.Zero(t, h.median("model", "lt_1mb", now, openAITTFTSampleTTL))
 }
 
 func TestDeriveOpenAISelectionSeed_NoAffinityAddsEntropy(t *testing.T) {

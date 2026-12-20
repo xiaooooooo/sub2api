@@ -269,7 +269,7 @@ func TestGzipUpstreamRequestBodyCompresses(t *testing.T) {
 	body := gzipRepeatableJSON()
 	req := newGzipJSONRequest(t, "opencode.ai", body)
 
-	out := svc.gzipUpstreamRequestBody(req)
+	out := svc.gzipRequestWithSettings(req, svc.cfg.Tuning())
 	if out == req {
 		t.Fatal("expected the request to be compressed")
 	}
@@ -364,7 +364,7 @@ func TestGzipUpstreamRequestBodySkips(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := tt.req(t)
-			if out := tt.svc.gzipUpstreamRequestBody(req); out != req {
+			if out := tt.svc.gzipRequestWithSettings(req, tt.svc.cfg.Tuning()); out != req {
 				t.Fatalf("%s: request should not be compressed", tt.name)
 			}
 		})

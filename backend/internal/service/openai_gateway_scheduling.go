@@ -245,8 +245,8 @@ func (s *OpenAIGatewayService) BindStickySession(ctx context.Context, groupID *i
 		return nil
 	}
 	ttl := openaiStickySessionTTL
-	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds > 0 {
-		ttl = time.Duration(s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds) * time.Second
+	if s != nil && s.cfg != nil && s.cfg.Tuning().StickySeconds > 0 {
+		ttl = time.Duration(s.cfg.Tuning().StickySeconds) * time.Second
 	}
 	return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
 }

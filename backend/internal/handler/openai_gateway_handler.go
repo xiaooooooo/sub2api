@@ -729,7 +729,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 	requireCompact := legacyCompact
 
-	maxAccountSwitches := h.maxAccountSwitches
+	maxAccountSwitches := h.switchLimit()
 	switchCount := 0
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
@@ -1589,7 +1589,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	maxAccountSwitches := h.maxAccountSwitches
+	maxAccountSwitches := h.switchLimit()
 	switchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
@@ -2666,6 +2666,13 @@ func validCodexDelegationEnvelope(value string) bool {
 	}
 }
 
+func (h *OpenAIGatewayHandler) switchLimit() int {
+	if h.cfg != nil && (h.cfg.Gateway.MaxAccountSwitches > 0 || h.cfg.HasPublishedTuning()) {
+		return h.cfg.Tuning().MaxSwitches
+	}
+	return h.maxAccountSwitches
+}
+
 func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	c *gin.Context,
 	userID int64,
@@ -2677,11 +2684,33 @@ func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	ctx := c.Request.Context()
 	var releaseKey func()
 	waitBudget := maxConcurrencyWait
-	if h.cfg != nil && h.cfg.Gateway.OpenAIHTTPKeyConcurrency > 0 && c.Request.URL.Path == "/v1/responses" {
+	var policy *config.GatewayTuning
+	if h.cfg != nil {
+		policy = h.cfg.Tuning()
+	}
+	if policy != nil && policy.KeyEnabled && c.Request.URL.Path == "/v1/responses" {
 		if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil && key.ID > 0 {
 			var err error
 			start := time.Now()
-			releaseKey, err = h.httpKeys.acquire(ctx, key.ID, h.cfg.Gateway.OpenAIHTTPKeyConcurrency)
+			waitBudget = time.Duration(policy.KeyWaitSeconds) * time.Second
+			var ping func() error
+			if policy.KeyHeartbeat && reqStream {
+				ping = func() error {
+					if !*streamStarted {
+						c.Header("Content-Type", "text/event-stream")
+						c.Header("Cache-Control", "no-cache")
+						c.Header("X-Accel-Buffering", "no")
+						*streamStarted = true
+					}
+					n, err := c.Writer.WriteString(string(SSEPingFormatComment))
+					if err == nil {
+						recordGatewayStreamHeartbeat(c, n)
+						c.Writer.Flush()
+					}
+					return err
+				}
+			}
+			releaseKey, err = h.httpKeys.acquire(ctx, key.ID, policy, ping)
 			waitBudget -= time.Since(start)
 			if err != nil {
 				h.handleConcurrencyError(c, err, "API key", *streamStarted)
@@ -3066,7 +3095,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	ctx := clientLifecycleCtx
 	maxIngressConnections := 0
 	if h.cfg != nil {
-		maxIngressConnections = h.cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey
+		maxIngressConnections = h.cfg.Tuning().WSKeyLimit
 	}
 	ingressLease, ingressLeaseAcquired, ingressLeaseErr := h.concurrencyHelper.AcquireOpenAIWSIngressLease(ctx, apiKey.ID, maxIngressConnections)
 	if ingressLeaseErr != nil {
@@ -3380,7 +3409,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
 	ctx = service.WithOpenAIGuardianParentAffinity(c.Request.Context(), c, firstMessage, reqModel)
-	maxAccountSwitches := h.maxAccountSwitches
+	maxAccountSwitches := h.switchLimit()
 	switchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
@@ -4712,10 +4741,10 @@ func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType
 // openAICompactKeepaliveInterval 复用流式 keepalive 配置作为 compact 下游
 // 心跳间隔；0 表示禁用（与流式路径语义一致）。
 func (h *OpenAIGatewayHandler) openAICompactKeepaliveInterval() time.Duration {
-	if h.cfg == nil || h.cfg.Gateway.StreamKeepaliveInterval <= 0 {
+	if h.cfg == nil || h.cfg.Tuning().Heartbeat <= 0 {
 		return 0
 	}
-	return time.Duration(h.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+	return time.Duration(h.cfg.Tuning().Heartbeat) * time.Second
 }
 
 func setOpenAIClientTransportHTTP(c *gin.Context) {

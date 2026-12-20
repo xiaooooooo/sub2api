@@ -190,6 +190,7 @@ func (m *openAIAccountSchedulerMetrics) recordSwitch() {
 }
 
 type openAIAccountRuntimeStats struct {
+	cfg          *config.Config
 	accounts     sync.Map
 	accountCount atomic.Int64
 }
@@ -209,7 +210,15 @@ func (s *openAIAccountRuntimeStats) recentlyOverloaded(id int64) bool {
 	}
 	value, _ := s.accounts.Load(id)
 	stat, _ := value.(*openAIAccountRuntimeStat)
-	return stat != nil && stat.lastOverloadAt.Load() > time.Now().Add(-15*time.Second).UnixNano()
+	window := 15 * time.Second
+	if s.cfg != nil {
+		t := s.cfg.Tuning()
+		if !t.Overload {
+			return false
+		}
+		window = time.Duration(t.OverloadSeconds) * time.Second
+	}
+	return stat != nil && stat.lastOverloadAt.Load() > time.Now().Add(-window).UnixNano()
 }
 
 func (s *OpenAIGatewayService) noteOpenAIOverload(account *Account, err error) {
@@ -230,13 +239,30 @@ type openAITTFTSample struct {
 	ms         float64
 	lastMs     float64
 	previousMs float64
+	older      [3]float64
 	observed   time.Time
 }
 
-// Keep scoring by EWMA, but require two consecutive slow samples before
-// bypassing a sticky account or moving it into the fallback pool.
+func (s *openAIAccountRuntimeStats) sampleTTL() time.Duration {
+	if s.cfg == nil {
+		return openAITTFTSampleTTL
+	}
+	return time.Duration(s.cfg.Tuning().SampleSeconds) * time.Second
+}
+
+// Require both a slow EWMA and consecutive slow observations.
 func (s openAITTFTSample) slow(cfg openAIStickyEscapeConfig) bool {
-	return cfg.enabled && s.ms > cfg.ttftMs && s.lastMs > cfg.ttftMs && s.previousMs > cfg.ttftMs
+	count := cfg.count
+	if count == 0 {
+		count = 2
+	}
+	recent := [5]float64{s.lastMs, s.previousMs, s.older[0], s.older[1], s.older[2]}
+	for _, ms := range recent[:count] {
+		if ms <= cfg.ttftMs {
+			return false
+		}
+	}
+	return cfg.enabled && s.ms > cfg.ttftMs
 }
 
 func newOpenAIAccountRuntimeStats() *openAIAccountRuntimeStats {
@@ -293,8 +319,9 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 		for {
 			old := stat.ttft.Load()
 			sample := &openAITTFTSample{ms: ms, lastMs: ms, observed: time.Now()}
-			if old != nil && sample.observed.Sub(old.observed) < openAITTFTSampleTTL {
+			if old != nil && sample.observed.Sub(old.observed) < s.sampleTTL() {
 				sample.previousMs = old.lastMs
+				sample.older = [3]float64{old.previousMs, old.older[0], old.older[1]}
 				sample.ms = alpha*sample.ms + (1-alpha)*old.ms
 			}
 			if stat.ttft.CompareAndSwap(old, sample) {
@@ -318,7 +345,7 @@ func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (float64, openAITT
 	}
 	errorRate := clamp01(math.Float64frombits(stat.errorRateEWMABits.Load()))
 	sample := stat.ttft.Load()
-	if sample == nil || time.Since(sample.observed) >= openAITTFTSampleTTL {
+	if sample == nil || time.Since(sample.observed) >= s.sampleTTL() {
 		return errorRate, openAITTFTSample{}
 	}
 	return errorRate, *sample
@@ -400,6 +427,7 @@ func (b *openAISelectionProbeBudget) wasAttempted(accountID int64) bool {
 }
 
 type openAIStickyEscapeConfig struct {
+	count     int
 	enabled   bool
 	ttftMs    float64
 	errorRate float64
@@ -2288,7 +2316,7 @@ func (s *OpenAIGatewayService) getOpenAIAccountScheduler(ctx context.Context) Op
 	}
 	s.openaiSchedulerOnce.Do(func() {
 		if s.openaiAccountStats == nil {
-			s.openaiAccountStats = newOpenAIAccountRuntimeStats()
+			s.openaiAccountStats = &openAIAccountRuntimeStats{cfg: s.cfg}
 		}
 		if s.openaiScheduler == nil {
 			s.openaiScheduler = newDefaultOpenAIAccountScheduler(s, s.openaiAccountStats)
@@ -2749,7 +2777,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 		if account.Platform == PlatformGrok {
 			return true
 		}
-		if s.cfg == nil || !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled {
+		if s.cfg == nil || !s.cfg.Tuning().WSRouter {
 			return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
 		}
 		mode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
@@ -2852,8 +2880,8 @@ func (s *OpenAIGatewayService) SnapshotOpenAIAccountSchedulerMetrics() OpenAIAcc
 }
 
 func (s *OpenAIGatewayService) openAIWSSessionStickyTTL() time.Duration {
-	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds > 0 {
-		return time.Duration(s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds) * time.Second
+	if s != nil && s.cfg != nil && s.cfg.Tuning().StickySeconds > 0 {
+		return time.Duration(s.cfg.Tuning().StickySeconds) * time.Second
 	}
 	return openaiStickySessionTTL
 }
@@ -2882,7 +2910,10 @@ func (s *OpenAIGatewayService) openAIWSLBTopKForRequest(ctx context.Context) int
 func (s *OpenAIGatewayService) openAIStickyEscapeConfig() openAIStickyEscapeConfig {
 	if s != nil && s.cfg != nil {
 		cfg := s.cfg.Gateway.OpenAIScheduler
-		enabled := cfg.StickyEscapeEnabled
+		tuning := s.cfg.Tuning()
+		cfg.StickyEscapeTTFTMs = tuning.SlowMs
+		cfg.StickyEscapeErrorRate = tuning.ErrorPercent / 100
+		enabled := tuning.Escape
 		if !enabled && cfg.StickyEscapeTTFTMs == 0 && cfg.StickyEscapeErrorRate == 0 {
 			enabled = true
 		}
@@ -2898,6 +2929,7 @@ func (s *OpenAIGatewayService) openAIStickyEscapeConfig() openAIStickyEscapeConf
 			errorRate = 0.5
 		}
 		return openAIStickyEscapeConfig{
+			count:     tuning.SlowCount,
 			enabled:   enabled,
 			ttftMs:    ttftMs,
 			errorRate: errorRate,

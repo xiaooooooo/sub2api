@@ -95,7 +95,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		}
 	}
 
-	maxAccountSwitches := h.maxAccountSwitches
+	maxAccountSwitches := h.switchLimit()
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
 	}

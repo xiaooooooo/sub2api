@@ -111,6 +111,7 @@ var errUpstreamClientLimitReached = errors.New("upstream client cache limit reac
 // poolSettings 连接池配置参数
 // 封装 Transport 所需的各项连接池参数
 type poolSettings struct {
+	disableKeepAlive      bool
 	maxIdleConns          int           // 最大空闲连接总数
 	maxIdleConnsPerHost   int           // 每主机最大空闲连接数
 	maxConnsPerHost       int           // 每主机最大连接数（含活跃）
@@ -308,8 +309,8 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 }
 
 func (s *httpUpstreamService) upstreamDrainTimeout() time.Duration {
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		return time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+	if s.cfg != nil && s.cfg.Tuning().StreamTimeout > 0 {
+		return time.Duration(s.cfg.Tuning().StreamTimeout) * time.Second
 	}
 	return pkghttputil.DefaultUpstreamDrainTimeout
 }
@@ -749,8 +750,14 @@ func (s *httpUpstreamService) getClientEntryForURL(proxyURL string, accountID in
 	// 根据请求 profile（例如 OpenAI）选择协议模式
 	var origin string
 	var policy config.OpenAITransportPolicy
-	if profile == service.HTTPUpstreamProfileOpenAI && len(s.openAIHosts) > 0 && target != nil {
-		policy = s.openAIHosts[strings.ToLower(target.Hostname())]
+	hosts := s.openAIHosts
+	if s.cfg != nil {
+		if current := s.cfg.Tuning().Policies; current != nil {
+			hosts = current
+		}
+	}
+	if profile == service.HTTPUpstreamProfileOpenAI && len(hosts) > 0 && target != nil {
+		policy = hosts[strings.ToLower(target.Hostname())]
 		if policy.Shards > 0 {
 			origin = strings.ToLower(target.Scheme + "://" + target.Host)
 			policy.HTTP2 = policy.HTTP2 && strings.EqualFold(target.Scheme, "https")
@@ -766,6 +773,9 @@ func (s *httpUpstreamService) getClientEntryForURL(proxyURL string, accountID in
 	}
 	// 构建连接池配置键（用于检测配置变更）
 	poolKey := buildPoolKey(settings, protocolMode)
+	if policy.Shards > 1 {
+		poolKey += fmt.Sprintf("|shards:%d", policy.Shards)
+	}
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
@@ -1039,6 +1049,9 @@ func buildPoolKey(settings poolSettings, protocolMode string) string {
 		settings.idleConnTimeout,
 		settings.responseHeaderTimeout,
 	)
+	if settings.disableKeepAlive {
+		base += "|keepalive:off"
+	}
 	if protocolMode == "" || protocolMode == upstreamProtocolModeDefault {
 		return base
 	}
@@ -1367,21 +1380,24 @@ func defaultPoolSettings(cfg *config.Config) poolSettings {
 	maxIdleConns := defaultMaxIdleConns
 	maxIdleConnsPerHost := defaultMaxIdleConnsPerHost
 	maxConnsPerHost := defaultMaxConnsPerHost
+	disableKeepAlive := false
 	idleConnTimeout := defaultIdleConnTimeout
 	responseHeaderTimeout := defaultResponseHeaderTimeout
 
 	if cfg != nil {
-		if cfg.Gateway.MaxIdleConns > 0 {
-			maxIdleConns = cfg.Gateway.MaxIdleConns
+		tuning := cfg.Tuning()
+		disableKeepAlive = !tuning.KeepAlive
+		if tuning.MaxIdle > 0 {
+			maxIdleConns = tuning.MaxIdle
 		}
-		if cfg.Gateway.MaxIdleConnsPerHost > 0 {
-			maxIdleConnsPerHost = cfg.Gateway.MaxIdleConnsPerHost
+		if tuning.IdlePerHost > 0 {
+			maxIdleConnsPerHost = tuning.IdlePerHost
 		}
-		if cfg.Gateway.MaxConnsPerHost >= 0 {
-			maxConnsPerHost = cfg.Gateway.MaxConnsPerHost
+		if tuning.ConnectionsPerHost >= 0 {
+			maxConnsPerHost = tuning.ConnectionsPerHost
 		}
-		if cfg.Gateway.IdleConnTimeoutSeconds > 0 {
-			idleConnTimeout = time.Duration(cfg.Gateway.IdleConnTimeoutSeconds) * time.Second
+		if tuning.IdleSeconds > 0 {
+			idleConnTimeout = time.Duration(tuning.IdleSeconds) * time.Second
 		}
 		if cfg.Gateway.ResponseHeaderTimeout >= 0 {
 			responseHeaderTimeout = time.Duration(cfg.Gateway.ResponseHeaderTimeout) * time.Second
@@ -1389,6 +1405,7 @@ func defaultPoolSettings(cfg *config.Config) poolSettings {
 	}
 
 	return poolSettings{
+		disableKeepAlive:      disableKeepAlive,
 		maxIdleConns:          maxIdleConns,
 		maxIdleConnsPerHost:   maxIdleConnsPerHost,
 		maxConnsPerHost:       maxConnsPerHost,
@@ -1437,6 +1454,7 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 	transport := &http.Transport{
 		DialContext:           newUpstreamDialer().DialContext,
 		TLSHandshakeTimeout:   defaultUpstreamTLSHandshakeTimeout,
+		DisableKeepAlives:     settings.disableKeepAlive,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,
@@ -1503,6 +1521,7 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 //   - socks5: SOCKS5 代理，使用 SOCKS5ProxyDialer（SOCKS5 隧道 + utls 握手）
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
 	transport := &http.Transport{
+		DisableKeepAlives:     settings.disableKeepAlive,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,

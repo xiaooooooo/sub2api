@@ -122,7 +122,7 @@ func (s *OpenAIGatewayService) openAIStickyLegacyTTL(ttl time.Duration) time.Dur
 }
 
 func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string) (int64, error) {
-	if s == nil || s.cache == nil {
+	if s == nil || (s.cfg != nil && !s.cfg.Tuning().Sticky) || s.cache == nil {
 		return 0, nil
 	}
 
@@ -193,7 +193,7 @@ func (s *OpenAIGatewayService) updateSticky(ctx context.Context, groupID *int64,
 }
 
 func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if s == nil || s.cache == nil || accountID <= 0 {
+	if s == nil || (s.cfg != nil && !s.cfg.Tuning().Sticky) || s.cache == nil || accountID <= 0 {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)
@@ -225,7 +225,7 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 // Selections can finish out of order. Only the winner may populate the
 // migration key. Explicit BindStickySession calls retain force-bind semantics.
 func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if s == nil || s.cache == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
+	if s == nil || (s.cfg != nil && !s.cfg.Tuning().Sticky) || s.cache == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return nil
 	}
 	ttl := s.openAIWSSessionStickyTTL()
@@ -265,7 +265,7 @@ func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, 
 }
 
 func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if s == nil || s.cache == nil {
+	if s == nil || (s.cfg != nil && !s.cfg.Tuning().Sticky) || s.cache == nil {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)

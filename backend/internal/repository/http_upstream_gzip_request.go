@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/tidwall/gjson"
 )
 
@@ -33,9 +34,10 @@ type upstreamRequestGzipTransport struct {
 }
 
 func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	out := t.upstream.gzipUpstreamRequestBody(req)
+	tuning := t.upstream.cfg.Tuning()
+	out := t.upstream.gzipRequestWithSettings(req, tuning)
 	resp, err := t.base.RoundTrip(out)
-	if err != nil || out == req || !t.upstream.cfg.Gateway.UpstreamGzipAuto || req.Context().Err() != nil {
+	if err != nil || out == req || tuning.GzipMode != "auto" || req.Context().Err() != nil {
 		return resp, err
 	}
 	if !upstreamRejectedGzip(resp) || req.Context().Err() != nil {
@@ -148,7 +150,7 @@ func explicitGzipRejection(message string) bool {
 // host allowlist or automatic mode is configured. The transport and its connection pool are
 // shared with the original client.
 func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Client {
-	if client == nil || s.cfg == nil || (!s.cfg.Gateway.UpstreamGzipAuto && len(s.cfg.Gateway.UpstreamGzipRequestHosts) == 0) {
+	if client == nil || s.cfg == nil || s.cfg.Tuning().GzipMode == "off" {
 		return client
 	}
 	if _, ok := client.Transport.(*upstreamRequestGzipTransport); ok {
@@ -163,21 +165,21 @@ func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Clie
 	return &clone
 }
 
-// gzipUpstreamRequestBody returns req unchanged unless it is a replayable JSON
+// gzipRequestWithSettings returns req unchanged unless it is a replayable JSON
 // body addressed to an eligible host and gzip saves at least 10% of the
 // bytes. The original body is never consumed on a skip.
-func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.Request {
+func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning *config.GatewayTuning) *http.Request {
 	if req == nil || req.URL == nil || req.Body == nil || req.GetBody == nil {
 		return req
 	}
 	if req.ContentLength < upstreamGzipMinBodyBytes || req.ContentLength > upstreamGzipMaxBodyBytes {
 		return req
 	}
-	if s.cfg.Gateway.UpstreamGzipAuto {
+	if tuning.GzipMode == "auto" {
 		if _, skip := s.gzipUnsupported.Get(gzipOrigin(req)); skip {
 			return req
 		}
-	} else if !upstreamGzipHostAllowed(req.URL.Hostname(), s.cfg.Gateway.UpstreamGzipRequestHosts) {
+	} else if tuning.GzipMode != "list" || !upstreamGzipHostAllowed(req.URL.Hostname(), tuning.GzipHosts) {
 		return req
 	}
 	if !compressibleUpstreamJSON(req.Header) {
