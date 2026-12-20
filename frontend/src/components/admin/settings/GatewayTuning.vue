@@ -13,13 +13,10 @@
         class="border-t border-gray-100 dark:border-dark-700">
         <summary class="cursor-pointer px-6 py-4 font-medium text-gray-800 dark:text-gray-100">{{ label(group.name) }}</summary>
         <div class="space-y-5 px-6 pb-6">
-          <template v-if="group.name === 'cache'">
-            <div class="flex flex-wrap items-center gap-3">
-              <button type="button" class="btn btn-secondary btn-sm" :disabled="reading" @click="loadHosts">{{ label('import') }}</button>
-              <router-link to="/admin/accounts" class="text-sm text-primary-600 hover:underline">{{ label('link') }} →</router-link>
-            </div>
-            <p class="text-xs text-gray-500 dark:text-gray-400">{{ label('note') }}</p>
-          </template>
+          <p v-if="group.name === 'cache'" class="text-xs text-gray-500 dark:text-gray-400">
+            {{ label('note') }}
+            <router-link to="/admin/accounts" class="text-primary-600 hover:underline">{{ label('link') }} →</router-link>
+          </p>
           <div v-for="field in group.fields" :key="field.key"
             class="flex gap-4" :class="field.kind === 'list' ? 'flex-col' : 'items-center justify-between'">
             <div>
@@ -36,12 +33,52 @@
             <select v-else-if="field.kind === 'mode'" :id="field.key" v-model="draft[field.key]" class="input w-auto shrink-0">
               <option v-for="mode in ['auto', 'list', 'off']" :key="mode" :value="mode">{{ label(mode) }}</option>
             </select>
-            <div v-else class="space-y-2">
-              <select v-if="hosts.length" :aria-label="label('choose')" class="input" @change="insertHost(field.key, $event)">
-                <option value="">{{ label('choose') }}</option>
-                <option v-for="host in hosts" :key="host" :value="host">{{ host }}</option>
-              </select>
+            <div v-else role="group" :aria-label="label(field.key)" class="space-y-2">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="reading"
+                :aria-expanded="activeList === field.key" @click="togglePicker(field.key)">
+                {{ label(activeList === field.key ? 'collapse' : hosts.length ? 'choose_hosts' : 'import') }}
+              </button>
+              <div v-if="activeList === field.key" class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-700">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="mr-auto text-xs text-gray-500 dark:text-gray-400" role="status">
+                    {{ t('admin.settings.features.tuning.selected_hosts', { count: selectedHosts.size, total: candidates.length }) }}
+                  </span>
+                  <button type="button" class="btn btn-secondary btn-sm" :disabled="reading || !candidates.length"
+                    @click="selectedHosts = new Set(candidates)">{{ label('select_all') }}</button>
+                  <button type="button" class="btn btn-secondary btn-sm" :disabled="!selectedHosts.size"
+                    @click="selectedHosts.clear()">{{ label('clear_selection') }}</button>
+                  <button type="button" class="btn btn-secondary btn-sm" :disabled="reading" @click="loadHosts">
+                    {{ label(reading ? 'loading_hosts' : 'refresh_hosts') }}
+                  </button>
+                </div>
+                <div class="grid max-h-40 gap-1 overflow-y-auto sm:grid-cols-2">
+                  <label v-for="host in candidates" :key="host" class="flex min-w-0 items-center gap-2 rounded p-1 text-sm">
+                    <input v-model="selectedHosts" type="checkbox" :value="host" :disabled="reading" />
+                    <span class="break-all">{{ host }}</span>
+                  </label>
+                </div>
+                <div v-if="candidates.length" class="flex flex-wrap items-center gap-3">
+                  <select v-if="field.key === 'transport_hosts'" v-model="transportMode"
+                    :aria-label="label('transport_batch_mode')" class="input w-auto">
+                    <option v-for="mode in transportModes" :key="mode" :value="mode">
+                      {{ label('transport_mode_' + mode.replace('/', '_')) }}
+                    </option>
+                  </select>
+                  <label v-if="field.key === 'transport_hosts'" class="flex items-center gap-2 text-sm">
+                    <input v-model="keepExisting" type="checkbox" />{{ label('keep_existing') }}
+                  </label>
+                  <input v-if="field.key === 'incremental_targets'" v-model.trim="incrementalModel" class="input w-56"
+                    :aria-label="label('incremental_model')" :placeholder="label('incremental_model')" />
+                  <button type="button" class="btn btn-secondary btn-sm"
+                    :disabled="reading || !selectedHosts.size || (field.key === 'incremental_targets' && !validModel)"
+                    @click="insertSelectedHosts(field.key)">{{ label(keepExisting ? 'add_selected' : 'replace_selected') }}</button>
+                  <span v-if="field.key === 'incremental_targets' && incrementalModel && !validModel"
+                    class="text-xs text-red-600" role="alert">{{ label('invalid_model') }}</span>
+                </div>
+                <p v-else-if="!reading" class="text-xs text-gray-500">{{ label('empty') }}</p>
+              </div>
               <textarea :id="field.key" v-model="rules[field.key]" class="input font-mono text-sm" rows="3" spellcheck="false"
+                @blur="rules[field.key] = normalizeRules(field.key, rules[field.key]).join('\n')"
                 :placeholder="examples[field.key]" :aria-describedby="field.key + '-hint'" />
             </div>
           </div>
@@ -129,24 +166,59 @@ const saved = ref<Settings>()
 const draft = ref<Values>()
 const rules = ref({ ...examples })
 const hosts = ref<string[]>([])
+const httpsHosts = ref<string[]>([])
+const activeList = ref<Keys<'list'>>()
+const candidates = computed(() => activeList.value === 'incremental_targets' ? httpsHosts.value : hosts.value)
+const selectedHosts = ref(new Set<string>())
+const keepExisting = ref(true)
+const transportModes = ['http1', 'http2', 'http2/2', 'http2/4'] as const
+const transportMode = ref<(typeof transportModes)[number]>('http2')
+const incrementalModel = ref('')
+const validModel = computed(() => incrementalModel.value.length > 0 && !/[?#@*,，\s\\\p{Cc}]/u.test(incrementalModel.value))
 const reading = ref(false)
 const busy = ref(false)
 const failure = ref('')
 
+function resetSelection() {
+  selectedHosts.value.clear()
+  keepExisting.value = true
+  incrementalModel.value = ''
+  transportMode.value = 'http2'
+}
+
 function fill(values: Values) {
+  resetSelection()
   draft.value = { ...values }
   for (const key of listKeys) rules.value[key] = (values[key] ?? []).join('\n')
 }
 function restore() {
   if (saved.value) fill(saved.value.defaults)
 }
-function lines(text: string) {
-  return [...new Set(text.split(/[\n,，]/).map(line => line.trim()).filter(Boolean))]
+
+function normalizeRules(key: Keys<'list'>, text: string) {
+  const unique = new Map<string, string>()
+  for (const raw of text.split(/[\n,，]/)) {
+    const line = raw.trim()
+    if (!line) continue
+    let rule = line.toLowerCase()
+    let identity = rule
+    if (key === 'transport_hosts') {
+      rule = rule.replace(/\s*=\s*/, '=')
+      identity = rule.split('=')[0]
+    } else if (key === 'incremental_targets') {
+      const separator = line.indexOf('/')
+      if (separator >= 0) rule = rule.slice(0, separator) + line.slice(separator)
+      identity = rule
+    }
+    if (!unique.has(identity)) unique.set(identity, rule)
+  }
+  return [...unique.values()]
 }
+
 const payload = computed(() => {
   if (!draft.value) return
   const values = { ...draft.value }
-  for (const key of listKeys) values[key] = lines(rules.value[key])
+  for (const key of listKeys) values[key] = normalizeRules(key, rules.value[key])
   return values
 })
 const dirty = computed(() => JSON.stringify(payload.value) !== JSON.stringify(saved.value?.values))
@@ -165,6 +237,9 @@ async function save() {
   if (busy.value) return false
   if (!dirty.value || !saved.value || !payload.value) return true
   const values = payload.value
+  for (const key of listKeys) {
+    if (!withinLimits(key, values[key])) return false
+  }
   for (const group of groups) {
     for (const field of group.fields) {
       if (field.kind !== 'number') continue
@@ -207,24 +282,39 @@ async function save() {
   }
 }
 
+function togglePicker(key: Keys<'list'>) {
+  resetSelection()
+  activeList.value = activeList.value === key ? undefined : key
+  if (activeList.value && !hosts.value.length) void loadHosts()
+}
+
 async function loadHosts() {
   reading.value = true
   try {
     const found = new Set<string>()
+    const secure = new Set<string>()
     for (let page = 1; ; page++) {
-      const result = await listAccounts(page, 100, { platform: 'openai', type: 'apikey' })
+      const result = await listAccounts(page, 100, { platform: 'openai', type: 'apikey', lite: '1' })
       for (const account of result.items) {
         const base = account.credentials?.base_url
         if (typeof base !== 'string' || !base) continue
         try {
-          const url = new URL(base)
-          if (['http:', 'https:'].includes(url.protocol)) found.add(url.host)
+          const endpoint = new URL(base)
+          if (!['http:', 'https:'].includes(endpoint.protocol)) continue
+          const hostname = endpoint.hostname.replace(/^\[|\]$/g, '')
+          found.add(hostname)
+          if (endpoint.protocol === 'https:') {
+            // Go matches URL.Host, including an explicitly configured default port.
+            const explicit443 = /^https:\/\/[^/?#]+:443(?:[/?#]|$)/i.test(base.trim())
+            secure.add(explicit443 ? endpoint.hostname + ':443' : endpoint.host)
+          }
         } catch { continue }
       }
       if (page >= result.pages || !result.items.length) break
     }
     hosts.value = [...found].sort()
-    if (!found.size) app.showError(label('empty'))
+    httpsHosts.value = [...secure].sort()
+    resetSelection()
   } catch (error) {
     app.showError(extractApiErrorMessage(error, t('common.error')))
   } finally {
@@ -232,15 +322,30 @@ async function loadHosts() {
   }
 }
 
-function insertHost(key: Keys<'list'>, event: Event) {
-  const select = event.target as HTMLSelectElement
-  if (!select.value) return
-  const url = new URL('https://' + select.value)
-  let rule = url.hostname
-  if (key === 'transport_hosts') rule += '=http2'
-  if (key === 'incremental_targets') rule = url.host + '/'
-  rules.value[key] = lines(rules.value[key] + '\n' + rule).join('\n')
-  select.value = ''
+function withinLimits(key: Keys<'list'>, entries: string[]) {
+  const encoder = new TextEncoder()
+  if (entries.length > 500 || entries.some(rule => encoder.encode(rule).length > 512)) {
+    app.showError(label(key) + ' · ' + label('rule_limits'))
+    return false
+  }
+  return true
+}
+
+function insertSelectedHosts(key: Keys<'list'>) {
+  const additions = Array.from(selectedHosts.value, host => {
+    if (key === 'transport_hosts') return host + '=' + transportMode.value
+    if (key === 'incremental_targets') return host + '/' + incrementalModel.value
+    return host
+  })
+  const existing = rules.value[key]
+  const lines = keepExisting.value ? [existing, ...additions] : [...additions, existing]
+  const merged = normalizeRules(key, lines.join('\n'))
+  if (!withinLimits(key, merged)) return
+  const updated = merged.join('\n')
+  if (updated === existing) app.showInfo(label('already_added'))
+  rules.value[key] = updated
+  keepExisting.value = true
+  selectedHosts.value.clear()
 }
 
 onMounted(load)

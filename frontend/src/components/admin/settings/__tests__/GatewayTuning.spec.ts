@@ -7,9 +7,15 @@ import admin from '@/i18n/locales/zh/admin/settings'
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), list: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: api }))
 vi.mock('@/api/admin/accounts', () => ({ list: api.list }))
-vi.mock('@/stores', () => ({ useAppStore: () => ({ showSuccess: vi.fn(), showError: vi.fn() }) }))
+const app = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn() }))
+vi.mock('@/stores', () => ({ useAppStore: () => app }))
 
-it('retains the per-key limit and host rules across switches and saves only edits', async () => {
+function page(bases: string[], pages = 1) {
+  return { items: bases.map(base_url => ({ credentials: { base_url } })), pages }
+}
+
+async function setup(transport: string[] = []) {
+  vi.clearAllMocks()
   const values = {
     header_keepalive: false,
     heartbeat: 10,
@@ -28,7 +34,7 @@ it('retains the per-key limit and host rules across switches and saves only edit
     incremental_targets: [],
     gzip_mode: 'auto',
     gzip_hosts: [],
-    transport_hosts: [],
+    transport_hosts: transport,
     keep_alive: false,
     idle_seconds: 1,
     max_idle: 1,
@@ -48,11 +54,25 @@ it('retains the per-key limit and host rules across switches and saves only edit
     overload_seconds: 1
   }
   api.get.mockResolvedValue({ data: { version: 0, values, defaults: values } })
-  api.list.mockResolvedValue({ items: [{ credentials: { base_url: 'https://second.example.com/v1' } }], pages: 1 })
+  api.list.mockResolvedValue(page(['https://second.example.com/v1']))
   api.put.mockImplementation((_url, body) => ({ data: { ...body, version: 1, defaults: values } }))
   const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh: { admin } } })
   const wrapper = mount(GatewayTuning, { global: { plugins: [i18n], stubs: { RouterLink: true } } })
   await flushPromises()
+  async function open(key: string) {
+    await wrapper.get('#' + key).element.parentElement!.querySelector('button')!.click()
+    await flushPromises()
+  }
+  function button(name: string) {
+    const match = wrapper.findAll('button').find(item => item.text() === name)
+    if (!match) throw new Error('Missing button ' + name)
+    return match
+  }
+  return { wrapper, values, open, button }
+}
+
+it('retains the per-key limit and host rules across switches and saves only edits', async () => {
+  const { wrapper, values, open, button } = await setup()
   expect(wrapper.text()).toContain('单个 API Key 并发限制')
   expect(wrapper.text()).not.toContain('admin.settings.features.tuning.')
   expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeDefined()
@@ -60,14 +80,101 @@ it('retains the per-key limit and host rules across switches and saves only edit
   await wrapper.get('#key_limit').setValue('7')
   await wrapper.get('#key_enabled').trigger('click')
   await wrapper.get('#cache_enabled').trigger('click')
-  await wrapper.get('button.btn-sm').trigger('click')
-  await flushPromises()
-  await wrapper.get('select[aria-label]').setValue('second.example.com')
+  await open('cache_hosts')
+  await button('一键全选').trigger('click')
+  await button('添加选中域名').trigger('click')
+  expect(api.put).not.toHaveBeenCalled()
   await wrapper.get('button.btn-primary').trigger('click')
   await flushPromises()
   expect(api.put).toHaveBeenCalledWith('/admin/settings/gateway-tuning', {
     version: 0, values: { ...values, key_limit: 7, cache_enabled: false, cache_hosts: ['relay.example.com', 'second.example.com'] },
   })
   expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('shares paged lightweight hosts but isolates selection, supports clearing, reloading and individual picks', async () => {
+  const { wrapper, open, button } = await setup()
+  api.list.mockResolvedValueOnce(page(['https://A.example:8443/v1', 'bad', 'ftp://skip.example'], 2))
+    .mockResolvedValueOnce(page(['https://a.example', 'http://b.example'], 2))
+  await open('cache_hosts')
+  expect(api.list).toHaveBeenLastCalledWith(2, 100, { platform: 'openai', type: 'apikey', lite: '1' })
+  await button('一键全选').trigger('click')
+  expect(wrapper.text()).toContain('已选 2 / 2 个域名')
+  await open('gzip_hosts')
+  expect(api.list).toHaveBeenCalledTimes(2)
+  expect(wrapper.text()).toContain('已选 0 / 2 个域名')
+  await button('一键全选').trigger('click')
+  await button('清空选择').trigger('click')
+  expect(button('添加选中域名').attributes('disabled')).toBeDefined()
+  await wrapper.get('input[value="a.example"]').setValue(true)
+  await button('添加选中域名').trigger('click')
+  expect(wrapper.get<HTMLTextAreaElement>('#gzip_hosts').element.value).toBe('a.example')
+  await button('一键全选').trigger('click')
+  await button('重新读取').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('已选 0 / 1 个域名')
+  expect(wrapper.get<HTMLTextAreaElement>('#cache_hosts').element.value).toBe('relay.example.com')
+  expect(api.put).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('keeps custom pools by default, replaces only selected hosts and deduplicates pasted rules', async () => {
+  const { wrapper, open, button } = await setup(['relay.example.com=http2/2'])
+  api.list.mockResolvedValueOnce(page(['https://relay.example.com', 'https://second.example.com:8080']))
+  await open('transport_hosts')
+  const mode = wrapper.get('select[aria-label="批量连接方式"]')
+  expect(mode.findAll('option').map(option => option.element.value)).toEqual(['http1', 'http2', 'http2/2', 'http2/4'])
+  await mode.setValue('http2/4')
+  await button('一键全选').trigger('click')
+  await button('添加选中域名').trigger('click')
+  const rules = wrapper.get<HTMLTextAreaElement>('#transport_hosts')
+  expect(rules.element.value).toBe('relay.example.com=http2/2\nsecond.example.com=http2/4')
+  await button('一键全选').trigger('click')
+  await button('添加选中域名').trigger('click')
+  expect(app.showInfo).toHaveBeenCalledOnce()
+  await wrapper.get('input[value="relay.example.com"]').setValue(true)
+  await mode.setValue('http1')
+  await wrapper.get('input[type="checkbox"]:not([value]):not([id])').setValue(false)
+  await button('应用并覆盖选中域名的规则').trigger('click')
+  expect(rules.element.value).toBe('relay.example.com=http1\nsecond.example.com=http2/4')
+  await rules.setValue(rules.element.value + '，RELAY.EXAMPLE.COM = http2\nTHIRD.EXAMPLE = HTTP2/2')
+  await rules.trigger('blur')
+  expect(rules.element.value.split('\n')).toHaveLength(3)
+  await wrapper.get('button.btn-primary').trigger('click')
+  await flushPromises()
+  expect(api.put.mock.calls[0][1].values.transport_hosts).toEqual([
+    'relay.example.com=http1', 'second.example.com=http2/4', 'third.example=http2/2',
+  ])
+  wrapper.unmount()
+})
+
+it('requires an exact model, preserves its case and ports, and excludes HTTP from continuation', async () => {
+  const { wrapper, open, button } = await setup()
+  api.list.mockResolvedValueOnce(page(['https://a.example:8443/v1', 'https://a.example:443', 'http://b.example']))
+  const rules = wrapper.get<HTMLTextAreaElement>('#incremental_targets')
+  await rules.setValue('A.EXAMPLE:443/org/model')
+  await open('incremental_targets')
+  await button('一键全选').trigger('click')
+  expect(button('添加选中域名').attributes('disabled')).toBeDefined()
+  const model = wrapper.get('input[aria-label="准确的上游模型名"]')
+  await model.setValue('org/*')
+  expect(button('添加选中域名').attributes('disabled')).toBeDefined()
+  await model.setValue('org/Model')
+  await button('添加选中域名').trigger('click')
+  expect(rules.element.value.split('\n')).toEqual(['a.example:443/org/model', 'a.example:443/org/Model', 'a.example:8443/org/Model'])
+  wrapper.unmount()
+})
+
+it('rejects over-limit batches without changing the draft', async () => {
+  const { wrapper, open, button } = await setup()
+  const rules = wrapper.get<HTMLTextAreaElement>('#cache_hosts')
+  const original = Array.from({ length: 500 }, (_, i) => i + '.example').join('\n')
+  await rules.setValue(original)
+  await open('cache_hosts')
+  await button('一键全选').trigger('click')
+  await button('添加选中域名').trigger('click')
+  expect(rules.element.value).toBe(original)
+  expect(app.showError).toHaveBeenCalledOnce()
   wrapper.unmount()
 })
