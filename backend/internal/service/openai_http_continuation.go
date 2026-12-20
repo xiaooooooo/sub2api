@@ -216,21 +216,26 @@ func (state *httpContinuation) observeCompleted(data []byte) {
 		return
 	}
 	response := gjson.GetBytes(data, "response")
-	output := response.Get("output")
-	item := output.Get("0")
-	content := item.Get("content")
-	text := content.Get("0.text")
 	id := response.Get("id").Str
 	if response.Get("status").Str != "completed" || !continuationResponseID.MatchString(id) {
 		return
 	}
 	state.completedID = id
-	if state.fallback || output.Get("#").Int() != 1 || item.Get("type").Str != "message" ||
-		item.Get("role").Str != "assistant" || content.Get("#").Int() != 1 ||
-		content.Get("0.type").Str != "output_text" || text.Str == "" {
+	text := continuationMessage(response.Get("output"))
+	if state.fallback || text == "" {
 		return
 	}
-	state.completedKey = continuationDigest(state.scope, []byte(state.prefix), text.Str)
+	state.completedKey = continuationDigest(state.scope, []byte(state.prefix), text)
+}
+
+func continuationMessage(output gjson.Result) string {
+	item := output.Get("0")
+	content := item.Get("content")
+	if output.Get("#").Int() != 1 || item.Get("type").Str != "message" ||
+		item.Get("role").Str != "assistant" || content.Get("#").Int() != 1 || content.Get("0.type").Str != "output_text" {
+		return ""
+	}
+	return content.Get("0.text").Str
 }
 
 func (state *httpContinuation) finish(id string) {

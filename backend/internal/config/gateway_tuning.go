@@ -32,6 +32,7 @@ type GatewayTuning struct {
 	MaxIdle            int      `json:"max_idle"`
 	IdlePerHost        int      `json:"idle_per_host"`
 	ConnectionsPerHost int      `json:"connections_per_host"`
+	DirectH2Fallback   bool     `json:"h2_fallback"`
 	ForceHTTP          bool     `json:"force_http"`
 	WSRouter           bool     `json:"ws_router"`
 	WSKeyLimit         int      `json:"ws_key_limit"`
@@ -87,6 +88,7 @@ func (c *Config) GatewayDefaults() GatewayTuning {
 		MaxIdle:            g.MaxIdleConns,
 		IdlePerHost:        g.MaxIdleConnsPerHost,
 		ConnectionsPerHost: g.MaxConnsPerHost,
+		DirectH2Fallback:   true,
 		ForceHTTP:          ws.ForceHTTP,
 		WSRouter:           ws.ModeRouterV2Enabled,
 		WSKeyLimit:         ws.MaxIngressConnectionsPerAPIKey,

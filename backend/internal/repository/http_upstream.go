@@ -166,7 +166,7 @@ type httpUpstreamService struct {
 	cfg     *config.Config                  // 全局配置
 	mu      sync.RWMutex                    // 保护 clients map 的读写锁
 	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
-	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
+	// 代理按 proxyKey 统计，直连按 HTTPS 源站隔离。
 	openAIHTTP2Fallbacks sync.Map
 	openAIHosts          map[string]config.OpenAITransportPolicy
 	gzipUnsupported      *gocache.Cache
@@ -228,17 +228,27 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 
 	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
 	client := s.httpClientForUpstreamRequest(entry.client, req)
-	client = s.httpClientWithGzip(client)
+	if profile != service.HTTPUpstreamProfileOpenAIProbe {
+		client = s.httpClientWithGzip(client)
+	}
 	client = httpClientWithGrokAccessDeniedFallback(client)
+	fallbackKey := entry.proxyKey
+	if profile == service.HTTPUpstreamProfileOpenAI && entry.protocolMode == upstreamProtocolModeOpenAIH2 {
+		fallbackKey = openAIHTTP2FallbackKey(entry.proxyKey, req.URL)
+	}
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
-		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, fallbackKey, err)
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		return nil, err
 	}
-	s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+	if resp.ProtoMajor == 2 && strings.HasPrefix(fallbackKey, "direct:") {
+		resp.Body = &directHTTP2Body{ReadCloser: resp.Body, upstream: s, key: fallbackKey}
+	} else {
+		s.recordOpenAIHTTP2Success(profile, entry.protocolMode, fallbackKey)
+	}
 
 	// 包装响应体，在关闭时自动减少计数并更新时间戳
 	// 这确保了流式响应（如 SSE）在完全读取前不会被淘汰
@@ -764,10 +774,17 @@ func (s *httpUpstreamService) getClientEntryForURL(proxyURL string, accountID in
 		}
 	}
 	protocolMode := s.resolveHostProtocol(profile, proxyKey, parsedProxy, policy)
+	if protocolMode == upstreamProtocolModeOpenAIH2 && profile == service.HTTPUpstreamProfileOpenAI &&
+		proxyKey == directProxyKey && s.directH2FallbackEnabled() && s.isOpenAIHTTP2FallbackActive(openAIHTTP2FallbackKey(proxyKey, target)) {
+		protocolMode = upstreamProtocolModeOpenAIH1Fallback
+	}
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, profile)
 	// 构建缓存键（根据隔离策略不同）
 	cacheKey := buildCacheKey(isolation, proxyKey, accountID, protocolMode)
+	if profile == service.HTTPUpstreamProfileOpenAIProbe {
+		cacheKey += "|compatibility-probe"
+	}
 	if origin != "" {
 		cacheKey += "|origin:" + origin
 	}
@@ -1120,6 +1137,10 @@ func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamPr
 }
 
 func (s *httpUpstreamService) resolveHostProtocol(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL, policy config.OpenAITransportPolicy) string {
+	if profile == service.HTTPUpstreamProfileOpenAIProbe {
+		// Negotiate independently of saved host rules and temporary fallback.
+		return upstreamProtocolModeOpenAIH2
+	}
 	if profile == service.HTTPUpstreamProfileLongStream {
 		return upstreamProtocolModeLongStreamH2
 	}
@@ -1233,23 +1254,54 @@ func isUpstreamTimeoutError(err error) bool {
 	return false
 }
 
+func (s *httpUpstreamService) directH2FallbackEnabled() bool {
+	return s.cfg == nil || s.cfg.Tuning().DirectH2Fallback
+}
+
+func openAIHTTP2FallbackKey(proxyKey string, target *url.URL) string {
+	if proxyKey != directProxyKey || target == nil || target.Scheme != "https" {
+		return proxyKey
+	}
+	return "direct:" + strings.TrimSuffix(strings.ToLower(target.Host), ":443")
+}
+
+// Response headers alone do not prove that an SSE stream completed successfully.
+type directHTTP2Body struct {
+	io.ReadCloser
+	upstream *httpUpstreamService
+	key      string
+	finished bool
+}
+
+func (b *directHTTP2Body) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !b.finished {
+		b.finished = true
+		if err == io.EOF {
+			b.upstream.recordOpenAIHTTP2Success(service.HTTPUpstreamProfileOpenAI, upstreamProtocolModeOpenAIH2, b.key)
+		} else {
+			b.upstream.recordOpenAIHTTP2Failure(service.HTTPUpstreamProfileOpenAI, upstreamProtocolModeOpenAIH2, b.key, err)
+		}
+	}
+	return n, err
+}
+
 func (s *httpUpstreamService) recordOpenAIHTTP2Failure(profile service.HTTPUpstreamProfile, protocolMode, proxyKey string, err error) {
 	if profile != service.HTTPUpstreamProfileOpenAI || protocolMode != upstreamProtocolModeOpenAIH2 {
 		return
 	}
 	settings := s.resolveOpenAIHTTP2Settings()
-	if !settings.allowProxyFallbackToHTTP1 {
-		return
-	}
-	if !isHTTPProxyKey(proxyKey) || !isOpenAIHTTP2CompatibilityError(err) {
+	direct := strings.HasPrefix(proxyKey, "direct:") && s.directH2FallbackEnabled()
+	proxy := isHTTPProxyKey(proxyKey) && settings.allowProxyFallbackToHTTP1
+	if !(direct || proxy) || !isOpenAIHTTP2CompatibilityError(err) {
 		return
 	}
 	state := s.getOrCreateOpenAIHTTP2FallbackState(proxyKey)
 	activated, until := state.recordFailure(time.Now(), settings.fallbackErrorThreshold, settings.fallbackWindow, settings.fallbackTTL)
-	if activated {
-		slog.Warn("openai_http2_proxy_fallback_activated",
-			"proxy", proxyKey,
-			"fallback_until", until.Format(time.RFC3339))
+	if activated && direct {
+		slog.Warn("openai_http2_direct_fallback_activated", "origin", strings.TrimPrefix(proxyKey, "direct:"), "fallback_until", until.Format(time.RFC3339))
+	} else if activated {
+		slog.Warn("openai_http2_proxy_fallback_activated", "fallback_until", until.Format(time.RFC3339))
 	}
 }
 
@@ -1257,7 +1309,7 @@ func (s *httpUpstreamService) recordOpenAIHTTP2Success(profile service.HTTPUpstr
 	if profile != service.HTTPUpstreamProfileOpenAI || protocolMode != upstreamProtocolModeOpenAIH2 {
 		return
 	}
-	if !isHTTPProxyKey(proxyKey) {
+	if !isHTTPProxyKey(proxyKey) && !strings.HasPrefix(proxyKey, "direct:") {
 		return
 	}
 	raw, ok := s.openAIHTTP2Fallbacks.Load(proxyKey)

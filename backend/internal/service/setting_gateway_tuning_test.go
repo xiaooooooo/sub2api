@@ -25,11 +25,13 @@ func TestGatewayTuningPersistsWithoutOverwritingStartup(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, svc.LoadGatewayTuning(ctx))
 	initial := svc.GatewayTuning()
+	require.True(t, initial.Values.DirectH2Fallback)
 	require.False(t, initial.Values.KeyEnabled)
 	require.Equal(t, 16, initial.Values.KeyLimit)
 	require.Equal(t, 2, initial.Values.Policies["relay.example.com"].Shards)
 	next := cfg.GatewayDefaults()
 	next.KeyEnabled = true
+	next.DirectH2Fallback = false
 	next.CacheEnabled = false
 	next.HeaderKeepalive = false
 	next.TransportHosts = []string{"relay.example.com=http2/4"}
@@ -42,6 +44,7 @@ func TestGatewayTuningPersistsWithoutOverwritingStartup(t *testing.T) {
 	require.True(t, initial.Values.HeaderKeepalive)
 	require.NoError(t, NewSettingService(repo, cfg).LoadGatewayTuning(ctx))
 	require.False(t, cfg.Tuning().HeaderKeepalive)
+	require.False(t, cfg.Tuning().DirectH2Fallback)
 	require.Equal(t, 4, cfg.Tuning().Policies["relay.example.com"].Shards)
 	require.Equal(t, []string{"relay.example.com"}, cfg.Tuning().CacheHosts)
 	for _, invalid := range []string{"*", "https://abc.com", "user:pass@abc.com", "example.com/path", ""} {

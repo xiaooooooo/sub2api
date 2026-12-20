@@ -4,14 +4,14 @@ import { createI18n } from 'vue-i18n'
 import GatewayTuning from '../GatewayTuning.vue'
 import admin from '@/i18n/locales/zh/admin/settings'
 
-const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), list: vi.fn() }))
+const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), list: vi.fn(), post: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: api }))
 vi.mock('@/api/admin/accounts', () => ({ list: api.list }))
 const app = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn() }))
 vi.mock('@/stores', () => ({ useAppStore: () => app }))
 
 function page(bases: string[], pages = 1) {
-  return { items: bases.map(base_url => ({ credentials: { base_url } })), pages }
+  return { items: bases.map((base_url, i) => ({ id: i + 1, name: 'test', credentials: { base_url } })), pages }
 }
 
 async function setup(transport: string[] = []) {
@@ -41,6 +41,7 @@ async function setup(transport: string[] = []) {
     idle_per_host: 1,
     connections_per_host: 1,
     force_http: false,
+    h2_fallback: true,
     ws_router: false,
     ws_key_limit: 1,
     sticky: false,
@@ -163,6 +164,99 @@ it('requires an exact model, preserves its case and ports, and excludes HTTP fro
   await model.setValue('org/Model')
   await button('添加选中域名').trigger('click')
   expect(rules.element.value.split('\n')).toEqual(['a.example:443/org/model', 'a.example:443/org/Model', 'a.example:8443/org/Model'])
+  wrapper.unmount()
+})
+
+it('runs probes only on request, keeps existing pool rules and stages verified targets until save', async () => {
+  const { wrapper, button } = await setup(['relay.example.com=http2/2'])
+  api.list.mockResolvedValueOnce(page(['https://relay.example.com', 'https://next.example:8443', 'http://skip.example']))
+  const details = wrapper.get('details')
+  details.element.open = true
+  await details.trigger('toggle')
+  await button('读取检测账号').trigger('click')
+  await flushPromises()
+  const model = wrapper.get('input[aria-label="准确的上游模型名"]')
+  await model.setValue('Org/Test')
+  expect(api.post).not.toHaveBeenCalled()
+  const good = { host: 'relay.example.com', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
+  api.post.mockResolvedValueOnce({ data: good }).mockResolvedValueOnce({
+    data: { ...good, host: 'next.example:8443', continuation: 'mismatch', gzip: 'http_415' },
+  })
+  await button('检测全部 2 个账号（最多 6 次请求）').trigger('click')
+  await flushPromises()
+  expect(api.post).toHaveBeenCalledTimes(2)
+  expect(api.post).toHaveBeenCalledWith('/admin/accounts/1/upstream-compatibility', { model: 'Org/Test' }, expect.anything())
+  expect(wrapper.text()).toContain('口令不符')
+  expect(wrapper.text()).toContain('HTTP 415')
+  await button('将 3 条建议填入草稿').trigger('click')
+  expect(api.put).not.toHaveBeenCalled()
+  await model.setValue('Other')
+  expect(wrapper.text()).not.toContain('口令不符')
+  await wrapper.get('#h2_fallback').trigger('click')
+  await button('保存网关设置').trigger('click')
+  await flushPromises()
+  expect(api.put.mock.calls[0][1].values).toMatchObject({
+    transport_hosts: ['relay.example.com=http2/2', 'next.example=http2'], gzip_hosts: [],
+    incremental_targets: ['relay.example.com/Org/Test'], incremental_enabled: false, h2_fallback: false,
+  })
+  wrapper.unmount()
+})
+
+it('withholds shared rules when a second account has failed the probe', async () => {
+  const { wrapper, button } = await setup()
+  api.list.mockResolvedValueOnce(page(['https://a.example', 'https://a.example']))
+  const details = wrapper.get('details')
+  details.element.open = true
+  await details.trigger('toggle')
+  await button('读取检测账号').trigger('click')
+  await flushPromises()
+  await wrapper.get('#gzip_mode').setValue('list')
+  await wrapper.get('input[aria-label="准确的上游模型名"]').setValue('Test')
+  const good = { host: 'a.example', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
+  api.post.mockResolvedValueOnce({ data: good }).mockRejectedValueOnce(new Error('Timeout'))
+  await button('检测全部 2 个账号（最多 6 次请求）').trigger('click')
+  await flushPromises()
+  expect(button('将 0 条建议填入草稿').attributes('disabled')).toBeDefined()
+  api.post.mockResolvedValueOnce({ data: good })
+  await wrapper.findAll('tbody button')[1].trigger('click')
+  await flushPromises()
+  await button('将 3 条建议填入草稿').trigger('click')
+  expect(wrapper.get<HTMLTextAreaElement>('#gzip_hosts').element.value).toBe('a.example')
+  expect(api.put).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('discards stale passes and late responses when stopping a new batch', async () => {
+  const { wrapper, button } = await setup()
+  api.list.mockResolvedValueOnce({ pages: 1, items: [
+    { id: 1, name: 'default', credentials: {} },
+    { id: 2, name: 'custom', credentials: { base_url: 'https://a.example' } },
+    { id: 3, name: 'shadow', parent_account_id: 2, credentials: { base_url: 'https://a.example' } },
+  ] })
+  const details = wrapper.get('details')
+  details.element.open = true
+  await details.trigger('toggle')
+  await button('读取检测账号').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(wrapper.text()).toContain('api.openai.com')
+  await wrapper.get('input[aria-label="准确的上游模型名"]').setValue('Test')
+  const good = { host: 'api.openai.com', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
+  api.post.mockResolvedValueOnce({ data: good }).mockResolvedValueOnce({ data: { ...good, host: 'a.example' } })
+  const all = '检测全部 2 个账号（最多 6 次请求）'
+  await button(all).trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('将 4 条建议填入草稿')
+  api.post.mockImplementationOnce((_path, _body, { signal }) => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ data: good }))
+  }))
+  await button(all).trigger('click')
+  await button('停止检测').trigger('click')
+  await flushPromises()
+  expect(api.post).toHaveBeenCalledTimes(3)
+  expect(wrapper.get('tbody').text()).not.toContain('通过')
+  expect(wrapper.text()).not.toContain('条建议填入草稿')
+  expect(button(all).attributes('disabled')).toBeUndefined()
   wrapper.unmount()
 })
 

@@ -131,6 +131,72 @@ func TestOpenAITransportHostAndProxy(t *testing.T) {
 	require.Len(t, fallbackPool.shards, 1)
 }
 
+func TestDirectHTTP2Fallback(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIHTTP2.Enabled = true
+	cfg.Gateway.OpenAITransportHosts = []string{"relay.test=http2/2", "legacy.test=http1"}
+	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	const profile = service.HTTPUpstreamProfileOpenAI
+	get := func(host string, p service.HTTPUpstreamProfile) *upstreamClientEntry {
+		entry, err := svc.getClientEntryForURL("", 1, 4, p, false, false, &url.URL{Scheme: "https", Host: host})
+		require.NoError(t, err)
+		return entry
+	}
+	for _, host := range []string{"relay.test", "default.test"} {
+		t.Run(host, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(service.WithHTTPUpstreamProfile(t.Context(), profile), http.MethodPost, "https://"+host+"/v1/responses", nil)
+			require.NoError(t, err)
+			entry := get(host, profile)
+			require.NotSame(t, entry, get(host, service.HTTPUpstreamProfileOpenAIProbe))
+			calls := 0
+			entry.client.Transport = gzipRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				switch calls {
+				case 1:
+					return nil, errors.New("http2: timeout awaiting response headers")
+				case 2, 4:
+					return nil, errors.New("http2: protocol error")
+				case 3:
+					return &http.Response{StatusCode: 200, ProtoMajor: 2, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+				default:
+					reader, writer := io.Pipe()
+					require.NoError(t, writer.CloseWithError(errors.New("http2: stream error")))
+					return &http.Response{StatusCode: 200, ProtoMajor: 2, Body: reader}, nil
+				}
+			})
+			for i := 1; i <= 5; i++ {
+				require.Equal(t, upstreamProtocolModeOpenAIH2, get(host, profile).protocolMode)
+				resp, err := svc.Do(req, "", 1, 4)
+				if i == 3 || i == 5 {
+					require.NoError(t, err)
+					_, err = io.ReadAll(resp.Body)
+					require.NoError(t, resp.Body.Close())
+				}
+				if i == 3 {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				require.Equal(t, i, calls)
+			}
+			require.Equal(t, upstreamProtocolModeOpenAIH1Fallback, get(host+":443", profile).protocolMode)
+			require.Equal(t, upstreamProtocolModeOpenAIH2, get(host+":8443", profile).protocolMode)
+			require.Equal(t, upstreamProtocolModeOpenAIH2, get("other.test", profile).protocolMode)
+			require.Equal(t, upstreamProtocolModeOpenAIH1, get("legacy.test", profile).protocolMode)
+			require.Equal(t, upstreamProtocolModeOpenAIH2, get(host, service.HTTPUpstreamProfileOpenAIProbe).protocolMode)
+			tuning := cfg.GatewayDefaults()
+			tuning.DirectH2Fallback = false
+			cfg.PublishTuning(tuning)
+			require.Equal(t, upstreamProtocolModeOpenAIH2, get(host, profile).protocolMode)
+			tuning.DirectH2Fallback = true
+			cfg.PublishTuning(tuning)
+			state := svc.getOrCreateOpenAIHTTP2FallbackState("direct:" + host)
+			state.fallbackUntil = time.Now().Add(-time.Second)
+			require.Equal(t, upstreamProtocolModeOpenAIH2, get(host, profile).protocolMode)
+		})
+	}
+}
+
 func TestOpenAITransportInterleavedWrites(t *testing.T) {
 	pool, err := newOpenAITransportPool(http2KeepAliveTestPoolSettings(), nil, upstreamProtocolModeOpenAIH2, 1, "https://relay.test")
 	require.NoError(t, err)
