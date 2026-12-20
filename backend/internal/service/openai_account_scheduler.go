@@ -197,6 +197,7 @@ type openAIAccountRuntimeStats struct {
 type openAIAccountRuntimeStat struct {
 	errorRateEWMABits atomic.Uint64
 	ttft              atomic.Pointer[openAITTFTSample]
+	streams           openAIStreamHistory
 }
 
 // A quiet account must be able to re-enter selection after a latency spike.
@@ -965,6 +966,10 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		return plan
 	}
 
+	weights := s.service.openAIWSSchedulerWeightsForRequest(ctx)
+	if weights.TTFT > 0 {
+		s.stats.applyComparableStreamTimes(ctx, req, candidates)
+	}
 	minPriority, maxPriority := openAIAccountSchedulingPriority(candidates[0].account), openAIAccountSchedulingPriority(candidates[0].account)
 	maxWaiting := 1
 	loadRateSum := 0.0
@@ -1002,7 +1007,6 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 	}
 	plan.loadSkew = calcLoadSkewByMoments(loadRateSum, loadRateSumSquares, len(candidates))
 
-	weights := s.service.openAIWSSchedulerWeightsForRequest(ctx)
 	now := time.Now()
 	upstreamCostFactors := map[int64]float64(nil)
 	if req.UseUpstreamTokenCost && weights.UpstreamCost > 0 {
@@ -2734,6 +2738,22 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 }
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	return s.reportOpenAIAccountScheduleResult(account, model, success, firstTokenMs, "", observedErr...)
+}
+
+func (s *OpenAIGatewayService) ReportOpenAIStreamScheduleResult(ctx context.Context, account *Account, model string, success bool, result *OpenAIForwardResult) {
+	if result == nil {
+		s.ReportOpenAIAccountScheduleResult(account, model, success, nil)
+		return
+	}
+	var bucket string
+	if success && result.streamTiming != nil && result.firstVisibleMs != nil && model != "" && len(model) <= 256 {
+		bucket, _ = ctx.Value(openAIStreamSizeKey{}).(string)
+	}
+	s.reportOpenAIAccountScheduleResult(account, model, success, result.SchedulingTTFTMs(), bucket)
+}
+
+func (s *OpenAIGatewayService) reportOpenAIAccountScheduleResult(account *Account, model string, success bool, firstTokenMs *int, bucket string, observedErr ...error) bool {
 	if account == nil {
 		return false
 	}
@@ -2758,6 +2778,11 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		return healthTripped
 	}
 	scheduler.ReportResult(accountID, success, firstTokenMs)
+	if bucket != "" && accountID > 0 && firstTokenMs != nil && *firstTokenMs > 0 {
+		if def, ok := scheduler.(*defaultOpenAIAccountScheduler); ok && def.stats != nil {
+			def.stats.loadOrCreate(accountID).streams.add(model, bucket, *firstTokenMs, time.Now())
+		}
+	}
 	return healthTripped
 }
 

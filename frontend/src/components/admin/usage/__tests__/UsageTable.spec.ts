@@ -196,6 +196,20 @@ describe('admin UsageTable tooltip', () => {
     }
   })
 
+  it('shows stream intervals only for measured rows and preserves zero milliseconds', () => {
+    const stream_timing = { write_request_ms: 0, written_to_first_byte_ms: 4619, handler_to_flush_ms: 5586 }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [baseImageRow, { ...baseImageRow, request_id: 'recent', image_count: 0, stream: true, stream_timing }],
+        loading: false,
+        columns: [{ key: 'latency', label: 'Latency' }],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(wrapper.findAll('details dd').map(cell => cell.text())).toEqual(['0ms', '4.62s', '5.59s'])
+    wrapper.unmount()
+  })
+
   it('shows output TPS in the latency cell using total duration', () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', output_tokens: 1000, duration_ms: 20_000, first_token_ms: 10_000 }
     const wrapper = mount(UsageTable, {

@@ -364,6 +364,45 @@ func TestOpenAIOutputTimingTrace(t *testing.T) {
 	require.Contains(t, fields, "written_to_first_byte_ms")
 }
 
+func TestOpenAIOutputTimingAdminUsage(t *testing.T) {
+	start := time.Now()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(OpenAIHandlerStartKey, start)
+	timing := &openAIOutputTiming{
+		status: 200, dispatch: start.Add(100 * time.Millisecond), headersAt: start.Add(5 * time.Second),
+		visibleAt: start.Add(5584 * time.Millisecond), flushedAt: start.Add(5586 * time.Millisecond),
+	}
+	conn := &openAIConnSample{acquired: start.Add(200 * time.Millisecond)}
+	timing.conn.Store(conn)
+	write := start.Add(264 * time.Millisecond)
+	conn.written.Store(&write)
+	require.Nil(t, timing.streamTiming(c))
+	conn.firstByte.Store(&start)
+	require.Nil(t, timing.streamTiming(c))
+	first := start.Add(4883 * time.Millisecond)
+	conn.firstByte.Store(&first)
+	got := timing.streamTiming(c)
+	require.Equal(t, &OpenAIStreamTiming{WriteRequestMs: 64, WrittenToFirstByteMs: 4619, HandlerToFlushMs: 5586}, got)
+
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billing := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(repo, billing, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	err := svc.RecordUsage(t.Context(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{RequestID: "test-stream", Stream: true, Model: "gpt-5.1", streamTiming: got},
+		APIKey: &APIKey{ID: 10, Group: &Group{RateMultiplier: 1}}, User: &User{ID: 20}, Account: &Account{ID: 30, Type: AccountTypeAPIKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, repo.lastLog)
+	row := *repo.lastLog
+	row.CreatedAt = row.CreatedAt.Truncate(time.Microsecond).UTC()
+	require.Equal(t, got, row.RecentStreamTiming())
+	row.APIKeyID++
+	require.Nil(t, row.RecentStreamTiming())
+	row.APIKeyID--
+	row.CreatedAt = row.CreatedAt.Add(time.Microsecond)
+	require.Nil(t, row.RecentStreamTiming())
+}
+
 func TestOpenAITTFTExpiresIndependently(t *testing.T) {
 	stats := newOpenAIAccountRuntimeStats()
 	slow, fast := 65000, 850

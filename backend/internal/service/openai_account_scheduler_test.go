@@ -3810,6 +3810,81 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceDistributesA
 	require.GreaterOrEqual(t, len(selected), 2)
 }
 
+func TestOpenAIStreamScheduleComparableLatency(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.LBTopK = 2
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT = 0.5
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1
+	svc := &OpenAIGatewayService{cfg: cfg, rateLimitService: newOpenAIAdvancedSchedulerRateLimitService("true")}
+	ctx := WithOpenAIStreamRequestSize(t.Context(), 6_000_000)
+	scheduler := svc.getOpenAIAccountScheduler(ctx).(*defaultOpenAIAccountScheduler)
+	accounts := []*Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+	}
+	req := OpenAIAccountScheduleRequest{RequestedModel: "gpt-5.1", SessionHash: "new"}
+	report := func(account *Account, ms int) {
+		svc.ReportOpenAIStreamScheduleResult(ctx, account, req.RequestedModel, true, &OpenAIForwardResult{
+			Stream: true, firstVisibleMs: &ms, streamTiming: &OpenAIStreamTiming{},
+		})
+	}
+	for _, ms := range []int{1000, 1100, 9000} {
+		report(accounts[0], ms)
+	}
+	report(accounts[1], 4500)
+	report(accounts[1], 4400)
+	plan := func(ctx context.Context) openAIAccountLoadPlan {
+		return scheduler.buildOpenAIAccountLoadPlan(ctx, req, accounts, nil)
+	}
+	require.Equal(t, plan(t.Context()).candidates, plan(ctx).candidates, "second account needs three samples")
+	report(accounts[1], 4600)
+	// Traffic on another model reverses the aggregate ranking.
+	for range 4 {
+		svc.ReportOpenAIAccountScheduleResult(accounts[0], "other", true, new(9000))
+	}
+	legacy := plan(t.Context())
+	matched := plan(ctx)
+	require.Less(t, legacy.candidates[0].score, legacy.candidates[1].score)
+	require.Equal(t, 1100.0, matched.candidates[0].ttft)
+	require.Greater(t, matched.candidates[0].score, matched.candidates[1].score)
+	// Replay the same session seeds through both Top-K draws, including the
+	// chance to select the slower account so it can recover and report samples.
+	countFast := func(plan openAIAccountLoadPlan) int {
+		count := 0
+		for i := range 1000 {
+			session := req
+			session.SessionHash = fmt.Sprintf("session-%d", i)
+			if scheduler.buildOpenAISelectionOrder(session, plan)[0].account.ID == accounts[0].ID {
+				count++
+			}
+		}
+		return count
+	}
+	before, after := countFast(legacy), countFast(matched)
+	t.Logf("fast account first among 1000 simulated sessions: legacy=%d matched=%d", before, after)
+	require.Greater(t, after, before)
+	require.Less(t, after, 1000)
+	busy := scheduler.buildOpenAIAccountLoadPlan(ctx, req, accounts, map[int64]*AccountLoadInfo{1: {LoadRate: 100}})
+	require.Less(t, busy.candidates[0].score, busy.candidates[1].score)
+	require.Equal(t, legacy.candidates, plan(WithOpenAIStreamRequestSize(ctx, 100)).candidates)
+	req.StickyAccountID = 2
+	require.Equal(t, legacy.candidates, plan(ctx).candidates)
+	req.StickyAccountID = 0
+	req.RequestedModel = "other"
+	require.Equal(t, legacy.candidates, plan(ctx).candidates)
+}
+
+func TestOpenAIStreamScheduleExpiry(t *testing.T) {
+	now := time.Now()
+	var h openAIStreamHistory
+	h.add("model", "lt_1mb", 300, now.Add(-openAITTFTSampleTTL))
+	h.add("model", "lt_1mb", 400, now)
+	h.add("model", "lt_1mb", 500, now)
+	require.Zero(t, h.median("model", "lt_1mb", now))
+}
+
 func TestDeriveOpenAISelectionSeed_NoAffinityAddsEntropy(t *testing.T) {
 	req := OpenAIAccountScheduleRequest{
 		RequestedModel: "gpt-5.1",

@@ -764,6 +764,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	selectionCtx := c.Request.Context()
+	if reqStream && !imageIntent && !videoRead && !requireCompact && requestPlatform == service.PlatformOpenAI {
+		selectionCtx = service.WithOpenAIStreamRequestSize(selectionCtx, len(body))
+	}
 	var (
 		requestPayloadHashComputed bool
 		requestPayloadHashValue    string
@@ -1262,15 +1265,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 		}
-		if result != nil {
-			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
-				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
-			}
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.SchedulingTTFTMs())
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), nil)
+		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
+		if result != nil && account.Type == service.AccountTypeOAuth && !account.IsShadow() {
+			h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 		}
+		scheduleModel := openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result)
+		h.gatewayService.ReportOpenAIStreamScheduleResult(selectionCtx, account, scheduleModel, openAIForwardSucceededForScheduling(result), result)
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		submitResponsesUsage(result)

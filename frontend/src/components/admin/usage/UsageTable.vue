@@ -276,6 +276,19 @@
               <span class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[durationSeverity(row.duration_ms ?? 0)]">{{ formatDuration(row.duration_ms) }}</span>
               <span class="text-gray-400 dark:text-gray-500" :title="t('usage.outputTpsHint')">{{ t('usage.outputTps') }}</span>
               <span data-testid="output-tps" class="font-medium tabular-nums text-gray-700 dark:text-gray-300">{{ formatUsageOutputRate(row) }}</span>
+              <details v-if="row.stream_timing" class="col-span-2 text-gray-600 dark:text-gray-300" @click.stop>
+                <summary class="cursor-pointer text-blue-600 dark:text-blue-400" :title="t('admin.usage.streamTimingHint')">
+                  {{ t('admin.usage.streamTiming') }}
+                </summary>
+                <dl class="mt-1 grid grid-cols-[auto_max-content] gap-x-2 gap-y-0.5 tabular-nums">
+                  <dt>{{ t('admin.usage.upstreamWrite') }}</dt>
+                  <dd>{{ formatDuration(row.stream_timing.write_request_ms) }}</dd>
+                  <dt>{{ t('admin.usage.upstreamWait') }}</dt>
+                  <dd>{{ formatDuration(row.stream_timing.written_to_first_byte_ms) }}</dd>
+                  <dt>{{ t('admin.usage.visibleFlush') }}</dt>
+                  <dd>{{ formatDuration(row.stream_timing.handler_to_flush_ms) }}</dd>
+                </dl>
+              </details>
             </div>
           </div>
         </template>

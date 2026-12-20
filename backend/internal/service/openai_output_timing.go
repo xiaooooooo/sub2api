@@ -250,6 +250,35 @@ func (t *openAIOutputTiming) firstVisibleMs() *int {
 	return &ms
 }
 
+// Only expose complete intervals from the final HTTP attempt. HandlerToFlushMs
+// includes routing and waiting and must not be added to the other two fields.
+type OpenAIStreamTiming struct {
+	WriteRequestMs       int64 `json:"write_request_ms"`
+	WrittenToFirstByteMs int64 `json:"written_to_first_byte_ms"`
+	HandlerToFlushMs     int64 `json:"handler_to_flush_ms"`
+}
+
+func (t *openAIOutputTiming) streamTiming(c *gin.Context) *OpenAIStreamTiming {
+	if t == nil || c == nil || t.status < 200 || t.status >= 300 || t.visibleAt.IsZero() || t.flushedAt.Before(t.visibleAt) {
+		return nil
+	}
+	start := c.GetTime(OpenAIHandlerStartKey)
+	sample := t.conn.Load()
+	write, ok := sample.completedWrite(t.dispatch)
+	if !ok || start.IsZero() || start.After(t.dispatch) || t.headersAt.After(t.visibleAt) {
+		return nil
+	}
+	first := sample.firstByte.Load()
+	if first.After(t.headersAt) {
+		return nil
+	}
+	return &OpenAIStreamTiming{
+		WriteRequestMs:       write.Milliseconds(),
+		WrittenToFirstByteMs: first.Sub(sample.acquired.Add(write)).Milliseconds(),
+		HandlerToFlushMs:     t.flushedAt.Sub(start).Milliseconds(),
+	}
+}
+
 func (t *openAIOutputTiming) response(resp *http.Response, at time.Time) {
 	if t != nil && resp != nil {
 		t.status, t.headersAt = resp.StatusCode, at

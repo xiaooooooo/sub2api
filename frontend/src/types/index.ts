@@ -1919,6 +1919,11 @@ export interface UsageLogAccountSummary {
 }
 
 export interface AdminUsageLog extends UsageLog {
+  stream_timing?: {
+    write_request_ms: number
+    written_to_first_byte_ms: number
+    handler_to_flush_ms: number
+  }
   upstream_model?: string | null
   upstream_reasoning_effort?: string | null
   upstream_response_model?: string | null

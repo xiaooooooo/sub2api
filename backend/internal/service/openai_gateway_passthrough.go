@@ -558,6 +558,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		firstVisibleMs:                timing.firstVisibleMs(),
+		streamTiming:                  timing.streamTiming(c),
 	}
 	if imageCount > 0 {
 		forwardResult.ImageCount = imageCount
