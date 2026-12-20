@@ -60,7 +60,7 @@ func gzipOrigin(req *http.Request) string {
 }
 
 func upstreamRejectedGzip(resp *http.Response) bool {
-	if resp == nil || resp.Body == nil || (resp.StatusCode != http.StatusUnsupportedMediaType && resp.StatusCode != http.StatusBadRequest) {
+	if resp == nil || resp.Body == nil || (resp.StatusCode != http.StatusUnsupportedMediaType && resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity) {
 		return false
 	}
 	// RFC 9110 section 12.5.3 distinguishes a rejected content coding from
@@ -134,6 +134,10 @@ func excludesGzip(values []string) bool {
 
 func explicitGzipRejection(message string) bool {
 	message = strings.ToLower(strings.TrimSpace(message))
+	switch strings.TrimRight(message, ". ") {
+	case "gzip compression not supported", "gzip compression is not supported", "unsupported request content-encoding", "unsupported request content-encoding: gzip", "unsupported_content_encoding", "content_encoding_not_supported", "unsupported_content_coding", "content encoding gzip is not supported":
+		return true
+	}
 	return strings.HasPrefix(message, "unsupported content-encoding") ||
 		strings.HasPrefix(message, "unsupported content encoding") ||
 		strings.HasPrefix(message, "gzip is not supported") ||
@@ -192,26 +196,23 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	if err != nil {
 		return req
 	}
-	// Read one extra byte to detect a stale ContentLength without buffering an
-	// unbounded reader.
-	raw, err := io.ReadAll(io.LimitReader(body, req.ContentLength+1))
-	_ = body.Close()
-	if err != nil || int64(len(raw)) != req.ContentLength {
-		return req
-	}
+	defer body.Close()
 
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err != nil {
 		return req
 	}
-	if _, err = zw.Write(raw); err != nil {
+	// Compress from the replay reader without a second full-size raw copy.
+	// The extra byte detects stale lengths without reading an unbounded body.
+	n, err := io.Copy(zw, io.LimitReader(body, req.ContentLength+1))
+	if err != nil || n != req.ContentLength {
 		return req
 	}
 	if err = zw.Close(); err != nil {
 		return req
 	}
-	if buf.Len() >= len(raw)*9/10 {
+	if int64(buf.Len()) >= n*9/10 {
 		return req // not worth the CPU: forward the original JSON
 	}
 
@@ -233,7 +234,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	slog.InfoContext(req.Context(), "upstream_request_gzip_compressed",
 		"gzip_prepare_ms", time.Since(started).Milliseconds(),
 		"host", req.URL.Host,
-		"raw_bytes", len(raw),
+		"raw_bytes", n,
 		"wire_bytes", buf.Len(),
 	)
 	return out

@@ -195,9 +195,32 @@ type openAIAccountRuntimeStats struct {
 }
 
 type openAIAccountRuntimeStat struct {
+	lastOverloadAt    atomic.Int64
 	errorRateEWMABits atomic.Uint64
 	ttft              atomic.Pointer[openAITTFTSample]
 	streams           openAIStreamHistory
+}
+
+// A short scheduling hint only. Keep the account available for overflow
+// and retain session ownership while a different account serves a turn.
+func (s *openAIAccountRuntimeStats) recentlyOverloaded(id int64) bool {
+	if s == nil || id <= 0 {
+		return false
+	}
+	value, _ := s.accounts.Load(id)
+	stat, _ := value.(*openAIAccountRuntimeStat)
+	return stat != nil && stat.lastOverloadAt.Load() > time.Now().Add(-15*time.Second).UnixNano()
+}
+
+func (s *OpenAIGatewayService) noteOpenAIOverload(account *Account, err error) {
+	var failure *UpstreamFailoverError
+	if account == nil || !errors.As(err, &failure) || !failure.IsOpenAICapacityShed() {
+		return
+	}
+	scheduler, ok := s.getOpenAIAccountScheduler(context.Background()).(*defaultOpenAIAccountScheduler)
+	if ok && scheduler.stats != nil {
+		scheduler.stats.loadOrCreate(account.ID).lastOverloadAt.Store(time.Now().UnixNano())
+	}
 }
 
 // A quiet account must be able to re-enter selection after a latency spike.
@@ -703,6 +726,9 @@ func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int6
 	}
 	errorRate, sample := s.stats.snapshot(accountID)
 	ttft = sample.ms
+	if s.stats.recentlyOverloaded(accountID) {
+		return "recent_overload", errorRate, ttft, true
+	}
 	if sample.slow(cfg) {
 		return "ttft", errorRate, ttft, true
 	}
@@ -938,7 +964,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 			errorRate: errorRate,
 			ttft:      sample.ms,
 			hasTTFT:   sample.ms > 0,
-			slowTTFT:  sample.slow(escapeCfg),
+			slowTTFT:  sample.slow(escapeCfg) || (escapeCfg.enabled && s.stats.recentlyOverloaded(account.ID)),
 		})
 	}
 
@@ -1549,7 +1575,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		// A weighted session can also spill over while its account is slow.
 		cfg := s.service.openAIStickyEscapeConfig()
 		_, sample := s.stats.snapshot(req.StickyAccountID)
-		if sample.slow(cfg) {
+		if sample.slow(cfg) || (cfg.enabled && s.stats.recentlyOverloaded(req.StickyAccountID)) {
 			req.PreserveStickyBinding = true
 		}
 	}
@@ -2757,8 +2783,11 @@ func (s *OpenAIGatewayService) reportOpenAIAccountScheduleResult(account *Accoun
 	if account == nil {
 		return false
 	}
-	if !success && len(observedErr) > 0 && skipOpenAIHealthFailure(observedErr[0]) {
-		return false
+	if !success && len(observedErr) > 0 {
+		s.noteOpenAIOverload(account, observedErr[0])
+		if skipOpenAIHealthFailure(observedErr[0]) {
+			return false
+		}
 	}
 	accountID := account.ID
 	healthTripped := false
@@ -2789,6 +2818,7 @@ func (s *OpenAIGatewayService) reportOpenAIAccountScheduleResult(account *Accoun
 // ObserveOpenAIAccountHealthFailure records failures that cannot reach the
 // scheduler-result path, for example after semantic response bytes were sent.
 func (s *OpenAIGatewayService) ObserveOpenAIAccountHealthFailure(ctx context.Context, account *Account, observedErr error) bool {
+	s.noteOpenAIOverload(account, observedErr)
 	if s == nil || s.rateLimitService == nil || account == nil || observedErr == nil || skipOpenAIHealthFailure(observedErr) {
 		return false
 	}

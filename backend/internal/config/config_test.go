@@ -147,6 +147,25 @@ func TestLoadDefaultMinOutputTokens(t *testing.T) {
 	require.Equal(t, 128, cfg.Gateway.MinOutputTokens)
 }
 
+func TestLoadOpenAIHTTPOptimizations(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Empty(t, cfg.Gateway.OpenAIHTTPContinuationTargets)
+	require.False(t, cfg.Gateway.OpenAIHeaderKeepalive)
+	require.Zero(t, cfg.Gateway.OpenAIHTTPKeyConcurrency)
+	t.Setenv("GATEWAY_OPENAI_HTTP_CONTINUATION_TARGETS", " relay.example.com/model, ,relay2.example.com/model ")
+	t.Setenv("GATEWAY_OPENAI_HEADER_KEEPALIVE", "true")
+	t.Setenv("GATEWAY_OPENAI_HTTP_KEY_CONCURRENCY", "3")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"relay.example.com/model", "relay2.example.com/model"}, cfg.Gateway.OpenAIHTTPContinuationTargets)
+	require.True(t, cfg.Gateway.OpenAIHeaderKeepalive)
+	require.Equal(t, 3, cfg.Gateway.OpenAIHTTPKeyConcurrency)
+	cfg.Gateway.OpenAIHTTPKeyConcurrency = -1
+	require.ErrorContains(t, cfg.Validate(), "openai_http_key_concurrency")
+}
+
 func TestLoadOpenAIRelaySessionHosts(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_RELAY_SESSION_HOSTS", " relay.example.com, ,relay2.example.com ")

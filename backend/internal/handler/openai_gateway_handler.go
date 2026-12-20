@@ -39,6 +39,7 @@ import (
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
 type OpenAIGatewayHandler struct {
+	httpKeys                   httpKeyQueue
 	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
 	billingCacheService        *service.BillingCacheService
@@ -2674,13 +2675,38 @@ func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	reqLog *zap.Logger,
 ) (func(), bool) {
 	ctx := c.Request.Context()
-	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, userID, userConcurrency, reqStream, streamStarted)
+	var releaseKey func()
+	waitBudget := maxConcurrencyWait
+	if h.cfg != nil && h.cfg.Gateway.OpenAIHTTPKeyConcurrency > 0 && c.Request.URL.Path == "/v1/responses" {
+		if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil && key.ID > 0 {
+			var err error
+			start := time.Now()
+			releaseKey, err = h.httpKeys.acquire(ctx, key.ID, h.cfg.Gateway.OpenAIHTTPKeyConcurrency)
+			waitBudget -= time.Since(start)
+			if err != nil {
+				h.handleConcurrencyError(c, err, "API key", *streamStarted)
+				return nil, false
+			}
+		}
+	}
+	userReleaseFunc, err := h.concurrencyHelper.acquireUserSlotWithWaitTimeout(c, userID, userConcurrency, waitBudget, reqStream, streamStarted)
 	if err != nil {
+		if releaseKey != nil {
+			releaseKey()
+		}
 		reqLog.Warn("openai.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", *streamStarted)
 		return nil, false
 	}
-	return wrapReleaseOnDone(ctx, userReleaseFunc), true
+	if releaseKey == nil {
+		return wrapReleaseOnDone(ctx, userReleaseFunc), true
+	}
+	return wrapReleaseOnDone(ctx, func() {
+		defer releaseKey()
+		if userReleaseFunc != nil {
+			userReleaseFunc()
+		}
+	}), true
 }
 
 // openAISlotAcquireResult 是账号槽位获取的三态结果。

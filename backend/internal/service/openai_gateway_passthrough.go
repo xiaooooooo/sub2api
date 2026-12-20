@@ -389,8 +389,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		upstreamStart := time.Now()
 		if reqStream {
 			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
+			timing.model = actualModel
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIResponsesUpstream(c, reqStream, upstreamReq, proxyURL, account)
 		timing.response(resp, time.Now())
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
@@ -491,6 +492,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, handleErr
 			}
 			usage = result.usage
+			timing.usage = usage
 			firstTokenMs = result.firstTokenMs
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
@@ -879,6 +881,10 @@ func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, u
 			"message": message,
 		},
 	})
+	if downstreamStatus >= 400 && StopOpenAICompactSSEKeepaliveCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, downstreamStatus, "upstream_error", message)
+		return
+	}
 	if writeOpenAICompactSSEBridge(c, downstreamStatus, body) {
 		return
 	}
@@ -1035,7 +1041,7 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 	// 回传。通用桥接会把 code 固定为 upstream_error，这里直接带上结构化 code，
 	// 否则本函数要保留的 error.code 恰好在 compact 流上丢失。
 	if (downstreamStatus < 200 || downstreamStatus >= 300) &&
-		openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+		StopOpenAICompactSSEKeepaliveCommitted(c) {
 		writeOpenAICompactSSEFailureWithCode(c, downstreamStatus, code, message)
 		return
 	}
@@ -2573,12 +2579,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage)
 							MarkResponseCommitted(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-							c.JSON(status, gin.H{
-								"error": gin.H{
-									"type":    errType,
-									"message": errMsg,
-								},
-							})
+							writeResponsesUpstreamError(c, status, errType, errMsg)
 							return resultWithUsage(), fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 						}
 					}

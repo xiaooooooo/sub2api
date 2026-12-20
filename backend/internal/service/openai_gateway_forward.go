@@ -1148,6 +1148,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	skipRelayCacheKey := false
+	defer s.beginHTTPContinuation(c, account, reqStream)()
 	var timing *openAIOutputTiming
 	if reqStream {
 		defer func() { timing.log(ctx, c, account.ID, startTime, false) }()
@@ -1183,13 +1184,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		upstreamStart := time.Now()
 		if reqStream {
 			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
+			timing.model = upstreamModel
 			timing.cacheProbeActive = cacheProbe != nil
 		}
 		// Snapshot the client-visible byte count before the attempt so the reset
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
-		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err := s.doOpenAIResponsesUpstream(c, reqStream, upstreamReq, proxyURL, account)
 		headersAt := time.Now()
 		timing.response(resp, headersAt)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, headersAt.Sub(upstreamStart).Milliseconds())
@@ -1240,6 +1242,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			upstreamCode := extractUpstreamErrorCode(respBody)
+			if currentContinuation(c).reject(resp.StatusCode, respBody) {
+				continue
+			}
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
@@ -1381,6 +1386,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				timing.events = streamResult.events
 			}
 			if err != nil {
+				if err == errHTTPContinuationRejected {
+					_ = resp.Body.Close()
+					continue
+				}
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on
 				// the same account; the reset is a transport incident, not an account
@@ -1435,6 +1444,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, err
 			}
 			usage = streamResult.usage
+			timing.usage = usage
 			firstTokenMs = streamResult.firstTokenMs
 			responseID = strings.TrimSpace(streamResult.responseID)
 			imageCount = streamResult.imageCount
@@ -1465,6 +1475,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			searchCount = nonStreamResult.searchCount
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		currentContinuation(c).finish(responseID)
 		if cacheProbe != nil && openAICacheHistory.record(cacheProbe, usage) {
 			cacheProbe.logDrop(ctx)
 		}
@@ -1621,6 +1632,7 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, 
 	}
 
 	body, relayID := s.relaySession(c, account, targetURL, body, skipRelayCacheKey)
+	body = s.continuationBody(c, account, targetURL, body)
 	if cacheProbe != nil {
 		cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
 	}

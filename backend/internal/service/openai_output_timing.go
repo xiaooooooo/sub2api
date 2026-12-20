@@ -35,7 +35,8 @@ type openAIOutputTiming struct {
 	conn                               atomic.Pointer[openAIConnSample]
 	requestBytes                       int64
 	status                             int
-	protocol                           string
+	protocol, model                    string
+	usage                              *OpenAIUsage
 	shard                              atomic.Int32
 	visibleAt, flushedAt               time.Time
 	firstTokenMs                       *int
@@ -47,6 +48,7 @@ type openAIOutputTiming struct {
 // Only retain timestamps. Never copy payloads, identifiers or tool names into logs.
 type openAIStreamEvents struct {
 	first, reasoning, tool, text time.Time
+	cacheReported                bool
 }
 
 func (e *openAIStreamEvents) observe(kind, data string) {
@@ -58,6 +60,17 @@ func (e *openAIStreamEvents) observe(kind, data string) {
 	case "response.output_item.added", "response.output_item.done":
 		e.observeItem(gjson.Get(data, "item"))
 	case "response.completed", "response.done":
+		// A missing cache counter is unknown, not an observed zero.
+		usage := gjson.Get(data, "response.usage")
+		if !usage.Exists() {
+			usage = gjson.Get(data, "usage")
+		}
+		for _, path := range []string{"input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens", "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens"} {
+			if usage.Get(path).Type == gjson.Number {
+				e.cacheReported = true
+				break
+			}
+		}
 		// Some relays only send a final snapshot.
 		if e.text.IsZero() || e.tool.IsZero() || e.reasoning.IsZero() {
 			gjson.Get(data, "response.output").ForEach(func(_, item gjson.Result) bool {
@@ -334,6 +347,15 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		zap.Int64("prepare_ms", t.firstDispatch.Sub(start).Milliseconds()),
 		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
 	}
+	if len(t.model) > 0 && len(t.model) <= 128 {
+		fields = append(fields, zap.String("upstream_model", t.model))
+	}
+	if u := t.usage; u != nil && u.InputTokens > 0 {
+		fields = append(fields, zap.Int("prompt_input_tokens", u.InputTokens))
+		if t.events.cacheReported || u.CacheReadInputTokens > 0 {
+			fields = append(fields, zap.Int("prompt_cached_tokens", u.CacheReadInputTokens))
+		}
+	}
 	value, _ := c.Get(OpenAIScheduleDecisionKey)
 	if decision, ok := value.(OpenAIAccountScheduleDecision); ok {
 		fields = append(fields,
@@ -389,6 +411,7 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	interval("forward_to_flush_ms", start, t.flushedAt)
 	if started := c.GetTime(OpenAIHandlerStartKey); !started.IsZero() && !started.After(t.flushedAt) {
 		interval("handler_to_flush_ms", started, t.flushedAt)
+		interval("handler_to_text_ms", started, t.events.text)
 		fields = append(fields, zap.Bool("slow_visible_flush", t.flushedAt.Sub(started) >= 5*time.Second))
 	}
 	logger.FromContext(ctx).Info("openai.first_visible_output", fields...)

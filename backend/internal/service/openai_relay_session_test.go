@@ -109,9 +109,10 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		c.Set("api_key", &APIKey{ID: 1})
+		c.Set(OpenAIHandlerStartKey, time.Now())
 		SetOpsLatencyMs(c, OpenAIAccountSlotMsKey, 37)
 		account := &Account{ID: 184, Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"api_key": "test", "base_url": "https://example.com/v1"}, Extra: map[string]any{"openai_passthrough": pass, "openai_responses_supported": true}}
-		data := ": heartbeat\n\n" + `data: {"type":"response.output_text.delta","delta":"private"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n"
+		data := ": heartbeat\n\n" + `data: {"type":"response.output_text.delta","delta":"private"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":8},"output_tokens":1}}}` + "\n\n"
 		data = `data: {"type":"response.output_item.added","item":{"type":"reasoning"}}` + "\n\n" +
 			`data: {"type":"response.function_call_arguments.delta","delta":"{}"}` + "\n\n" + data
 		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))}}
@@ -127,6 +128,10 @@ func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
 		require.Equal(t, pass, fields["passthrough"])
+		require.Equal(t, "gpt-5.4", fields["upstream_model"])
+		require.EqualValues(t, 10, fields["prompt_input_tokens"])
+		require.EqualValues(t, 8, fields["prompt_cached_tokens"])
+		require.Contains(t, fields, "handler_to_text_ms")
 		require.Equal(t, false, fields["cache_probe_active"])
 		require.Equal(t, false, fields["inbound_cache_key_present"])
 		require.Equal(t, false, fields["relay_cache_key_rejected"])
@@ -167,6 +172,7 @@ func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
 	entries := logs.FilterMessage("openai.first_visible_output").All()
 	require.Len(t, entries, 1)
 	fields := entries[0].ContextMap()
+	require.NotContains(t, fields, "prompt_cached_tokens")
 	require.Equal(t, true, fields["relay_cache_key_rejected"])
 	require.Equal(t, false, fields["relay_cache_key_injected"])
 	require.Equal(t, "preserved", fields["relay_cache_decision"])
@@ -201,6 +207,9 @@ func TestOpenAIOutputTimingFirstEvent(t *testing.T) {
 	events.observe("response.output_text.delta", `{"delta":""}`)
 	require.True(t, events.text.IsZero())
 	events.observe("response.completed", `{"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}`)
+	require.False(t, events.cacheReported)
+	events.observe("response.done", `{"response":{"usage":{"input_tokens_details":{"cached_tokens":0}}}}`)
+	require.True(t, events.cacheReported)
 	firstText := events.text
 	require.False(t, firstText.IsZero())
 	events.observe("response.output_text.delta", `{"delta":"later"}`)

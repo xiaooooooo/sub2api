@@ -76,6 +76,23 @@ func StartOpenAICompactSSEKeepalive(c *gin.Context, interval time.Duration) func
 	return startOpenAISSEKeepalive(c, interval)
 }
 
+// A heartbeat commits HTTP 200. Only explicitly enabled streaming requests
+// can opt into reporting subsequent upstream errors as SSE failure events.
+func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, stream bool, req *http.Request, proxy string, account *Account) (*http.Response, error) {
+	if stream && s.cfg != nil && s.cfg.Gateway.OpenAIHeaderKeepalive && c != nil && c.Request != nil && c.Request.URL.Path == "/v1/responses" && !openAICompactClientWantsStream(c) && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
+		defer startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)()
+	}
+	return s.doOpenAIUpstream(req, proxy, account)
+}
+
+func writeResponsesUpstreamError(c *gin.Context, status int, kind, message string) {
+	if StopOpenAICompactSSEKeepaliveCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, status, kind, message)
+		return
+	}
+	c.JSON(status, gin.H{"error": gin.H{"type": kind, "message": message}})
+}
+
 // startOpenAISSEKeepalive 是不检查 compact 标记的内部入口，供【已经确定处于
 // SSE 流式上下文】的调用方使用（例如 /v1/responses 透传：进入流式循环时上游
 // 已返回 text/event-stream，SSE 响应头也已设好）。

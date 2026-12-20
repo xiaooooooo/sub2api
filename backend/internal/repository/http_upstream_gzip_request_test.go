@@ -30,6 +30,27 @@ func (f gzipRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 	return f(req)
 }
 
+func TestUpstreamGzipExplicitRejection(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		body     string
+		rejected bool
+	}{
+		{422, `{"error":{"code":"content_encoding_not_supported"}}`, true},
+		{422, `{"detail":"Gzip compression not supported."}`, true},
+		{400, "Unsupported request Content-Encoding: gzip", true},
+		{422, `{"message":"invalid JSON"}`, false},
+		{422, `{"input":"gzip compression not supported"}`, false},
+		{500, "gzip compression not supported", false},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+		require.Equal(t, tc.rejected, upstreamRejectedGzip(resp))
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, tc.body, string(data))
+	}
+}
+
 func TestUpstreamGzipAutoFallback(t *testing.T) {
 	svc := newGzipTestService()
 	svc.cfg.Gateway.UpstreamGzipAuto = true

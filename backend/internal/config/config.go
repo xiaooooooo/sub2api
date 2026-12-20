@@ -1234,6 +1234,10 @@ type GatewayConfig struct {
 
 	// OpenAIRelaySessionHosts limits Responses cache/session adaptation to compatible relay hosts.
 	OpenAIRelaySessionHosts []string `mapstructure:"openai_relay_session_hosts"`
+	// Exact host/model pairs verified for stateless HTTP continuation (store=false).
+	OpenAIHTTPContinuationTargets []string `mapstructure:"openai_http_continuation_targets"`
+	OpenAIHeaderKeepalive         bool     `mapstructure:"openai_header_keepalive"`
+	OpenAIHTTPKeyConcurrency      int      `mapstructure:"openai_http_key_concurrency"`
 	// OpenAITransportHosts selects the upstream protocol and pool count by exact hostname.
 	OpenAITransportHosts []string `mapstructure:"openai_transport_hosts"`
 	// UpstreamGzipRequestHosts: 需要 gzip 压缩上游请求体的主机名白名单（默认空=关闭）。
@@ -1967,7 +1971,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 
 	// []string 无法被 mapstructure 从环境变量字符串直接反序列化，这里显式解析逗号分隔的主机白名单。
-	for _, key := range []string{"upstream_gzip_request_hosts", "openai_relay_session_hosts", "openai_transport_hosts"} {
+	for _, key := range []string{"upstream_gzip_request_hosts", "openai_relay_session_hosts", "openai_transport_hosts", "openai_http_continuation_targets"} {
 		raw, ok := os.LookupEnv("GATEWAY_" + strings.ToUpper(key))
 		if !ok {
 			continue
@@ -2572,6 +2576,9 @@ func setDefaults() {
 	// Gateway
 	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
 	viper.SetDefault("gateway.openai_relay_session_hosts", []string{})
+	viper.SetDefault("gateway.openai_http_continuation_targets", []string{})
+	viper.SetDefault("gateway.openai_header_keepalive", false)
+	viper.SetDefault("gateway.openai_http_key_concurrency", 0)
 	viper.SetDefault("gateway.openai_transport_hosts", []string{})
 	viper.SetDefault("gateway.upstream_gzip_auto", false)
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
@@ -3625,6 +3632,9 @@ func (c *Config) Validate() error {
 	if c.Gateway.NonStreamClientDisconnectTimeout != 0 &&
 		(c.Gateway.NonStreamClientDisconnectTimeout < 30 || c.Gateway.NonStreamClientDisconnectTimeout > 3600) {
 		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be 0 or between 30-3600 seconds")
+	}
+	if c.Gateway.OpenAIHTTPKeyConcurrency < 0 {
+		return fmt.Errorf("gateway.openai_http_key_concurrency must be non-negative")
 	}
 	if c.Gateway.StreamKeepaliveInterval < 0 {
 		return fmt.Errorf("gateway.stream_keepalive_interval must be non-negative")
