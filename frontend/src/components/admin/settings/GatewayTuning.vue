@@ -9,8 +9,7 @@
       <button type="button" class="btn btn-secondary" @click="load">{{ label('retry') }}</button>
     </div>
     <fieldset v-if="draft" :disabled="busy" class="min-w-0">
-      <UpstreamCompatibility :targets="probeTargets" :reading="reading" :loaded="hostsLoaded" :gzip-list="draft.gzip_mode === 'list'"
-        @reload="loadHosts" @apply="applyRecommendations" @running="probing = $event" />
+      <UpstreamCompatibility :pauses="saved?.pauses ?? []" :refreshing="refreshing" @refresh="refreshPauses" />
       <details v-for="group in groups" :key="group.name" :open="group.name === 'queue'"
         class="border-t border-gray-100 dark:border-dark-700">
         <summary class="cursor-pointer px-6 py-4 font-medium text-gray-800 dark:text-gray-100">{{ label(group.name) }}</summary>
@@ -36,7 +35,7 @@
               <option v-for="mode in ['auto', 'list', 'off']" :key="mode" :value="mode">{{ label(mode) }}</option>
             </select>
             <div v-else role="group" :aria-label="label(field.key)" class="space-y-2">
-              <button type="button" class="btn btn-secondary btn-sm" :disabled="reading || probing"
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="reading"
                 :aria-expanded="activeList === field.key" @click="togglePicker(field.key)">
                 {{ label(activeList === field.key ? 'collapse' : hosts.length ? 'choose_hosts' : 'import') }}
               </button>
@@ -49,7 +48,7 @@
                     @click="selectedHosts = new Set(candidates)">{{ label('select_all') }}</button>
                   <button type="button" class="btn btn-secondary btn-sm" :disabled="!selectedHosts.size"
                     @click="selectedHosts.clear()">{{ label('clear_selection') }}</button>
-                  <button type="button" class="btn btn-secondary btn-sm" :disabled="reading || probing" @click="loadHosts">
+                  <button type="button" class="btn btn-secondary btn-sm" :disabled="reading" @click="loadHosts">
                     {{ label(reading ? 'loading_hosts' : 'refresh_hosts') }}
                   </button>
                 </div>
@@ -101,7 +100,7 @@ import { useI18n } from 'vue-i18n'
 import { apiClient } from '@/api/client'
 import { list as listAccounts } from '@/api/admin/accounts'
 import Toggle from '@/components/common/Toggle.vue'
-import UpstreamCompatibility, { type ProbeTarget, type Recommendations } from './UpstreamCompatibility.vue'
+import UpstreamCompatibility, { type Pause } from './UpstreamCompatibility.vue'
 import { useAppStore } from '@/stores'
 import { extractApiErrorMessage } from '@/utils/apiError'
 
@@ -121,6 +120,7 @@ const groups = [
   ] },
   { name: 'cache', fields: [
     { key: 'cache_enabled', kind: 'toggle' },
+    { key: 'cache_auto', kind: 'toggle' },
     { key: 'cache_hosts', kind: 'list' },
     { key: 'gzip_mode', kind: 'mode' },
     { key: 'gzip_hosts', kind: 'list' },
@@ -156,7 +156,7 @@ type Field = typeof groups[number]['fields'][number]
 type Keys<K> = Extract<Field, { kind: K }>['key']
 type Values = Record<Keys<'toggle'>, boolean> & Record<Keys<'number'>, number> &
   Record<Keys<'list'>, string[]> & { gzip_mode: 'auto' | 'off' | 'list' }
-interface Settings { version: number; values: Values; defaults: Values }
+interface Settings { version: number; values: Values; defaults: Values; pauses?: Pause[] }
 const examples: Record<Keys<'list'>, string> = {
   cache_hosts: 'relay.example.com', gzip_hosts: 'relay.example.com',
   incremental_targets: 'relay.example.com/model', transport_hosts: 'relay.example.com=http2/2',
@@ -180,11 +180,21 @@ const transportMode = ref<(typeof transportModes)[number]>('http2')
 const incrementalModel = ref('')
 const validModel = computed(() => incrementalModel.value.length > 0 && !/[?#@*,，\s\\\p{Cc}]/u.test(incrementalModel.value))
 const reading = ref(false)
-const probing = ref(false)
-const probeTargets = ref<ProbeTarget[]>([])
-const hostsLoaded = ref(false)
 const busy = ref(false)
 const failure = ref('')
+const refreshing = ref(false)
+
+async function refreshPauses() {
+  refreshing.value = true
+  try {
+    const { data } = await apiClient.get<Settings>(url)
+    if (saved.value) saved.value.pauses = data.pauses
+  } catch (error) {
+    app.showError(extractApiErrorMessage(error, t('common.error')))
+  } finally {
+    refreshing.value = false
+  }
+}
 
 function resetSelection() {
   selectedHosts.value.clear()
@@ -259,7 +269,7 @@ async function save() {
     }
   }
   const missingList = [
-    values.cache_enabled && !values.cache_hosts.length && 'cache_hosts',
+    values.cache_enabled && !values.cache_auto && !values.cache_hosts.length && 'cache_hosts',
     values.incremental_enabled && !values.incremental_targets.length && 'incremental_targets',
     values.gzip_mode === 'list' && !values.gzip_hosts.length && 'gzip_hosts',
   ].find(Boolean)
@@ -300,13 +310,12 @@ async function loadHosts() {
   try {
     const found = new Set<string>()
     const secure = new Set<string>()
-    const targets = new Map<number, ProbeTarget>()
     for (let page = 1; ; page++) {
       const result = await listAccounts(page, 100, { platform: 'openai', type: 'apikey', lite: '1' })
       for (const account of result.items) {
         const base = account.credentials?.base_url
         if (!base && !account.parent_account_id) {
-          targets.set(account.id, { id: account.id, name: account.name, host: 'api.openai.com', hostname: 'api.openai.com' })
+          found.add('api.openai.com')
           continue
         }
         if (typeof base !== 'string') continue
@@ -316,11 +325,8 @@ async function loadHosts() {
           const hostname = endpoint.hostname.replace(/^\[|\]$/g, '')
           found.add(hostname)
           if (endpoint.protocol === 'https:') {
-            // Go matches URL.Host, including an explicitly configured default port.
             const explicit443 = /^https:\/\/[^/?#]+:443(?:[/?#]|$)/i.test(base.trim())
-            const host = explicit443 ? endpoint.hostname + ':443' : endpoint.host
-            secure.add(host)
-            if (!account.parent_account_id) targets.set(account.id, { id: account.id, name: account.name, host, hostname })
+            secure.add(explicit443 ? endpoint.hostname + ':443' : endpoint.host)
           }
         } catch { continue }
       }
@@ -328,8 +334,6 @@ async function loadHosts() {
     }
     hosts.value = [...found].sort()
     httpsHosts.value = [...secure].sort()
-    probeTargets.value = [...targets.values()]
-    hostsLoaded.value = true
     resetSelection()
   } catch (error) {
     app.showError(extractApiErrorMessage(error, t('common.error')))
@@ -345,22 +349,6 @@ function withinLimits(key: Keys<'list'>, entries: string[]) {
     return false
   }
   return true
-}
-
-function applyRecommendations(additions: Recommendations) {
-  const updated = { ...rules.value }
-  for (const key of ['transport_hosts', 'gzip_hosts', 'incremental_targets'] as const) {
-    if (!additions[key].length) continue
-    const merged = normalizeRules(key, [updated[key], ...additions[key]].join('\n'))
-    if (!withinLimits(key, merged)) return
-    updated[key] = merged.join('\n')
-  }
-  if (JSON.stringify(updated) === JSON.stringify(rules.value)) {
-    app.showInfo(label('already_added'))
-    return
-  }
-  rules.value = updated
-  app.showInfo(label('recommendations_added'))
 }
 
 function insertSelectedHosts(key: Keys<'list'>) {

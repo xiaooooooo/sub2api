@@ -19,12 +19,21 @@ func TestGatewayTuningPersistsWithoutOverwritingStartup(t *testing.T) {
 	g.OpenAIWS.StickySessionTTLSeconds = 3600
 	g.OpenAIScheduler.StickyEscapeTTFTMs = 15000
 	g.OpenAIRelaySessionHosts = []string{"relay.example.com"}
+	g.OpenAIHTTPContinuationTargets = []string{"relay.example.com/model-X"}
 	g.OpenAITransportHosts = []string{"relay.example.com=http2/2"}
 	repo := newChannelMonitorOrderSettingRepo()
 	svc := NewSettingService(repo, cfg)
 	ctx := t.Context()
 	require.NoError(t, svc.LoadGatewayTuning(ctx))
 	initial := svc.GatewayTuning()
+	require.False(t, initial.Values.IncrementalEnabled)
+	require.True(t, initial.Values.CacheAuto)
+	auto := cfg.GatewayDefaults()
+	auto.CacheHosts = nil
+	auto.CacheAuto = false
+	require.Error(t, auto.Validate())
+	auto.CacheAuto = true
+	require.NoError(t, auto.Validate())
 	require.True(t, initial.Values.DirectH2Fallback)
 	require.False(t, initial.Values.KeyEnabled)
 	require.Equal(t, 16, initial.Values.KeyLimit)
@@ -33,6 +42,7 @@ func TestGatewayTuningPersistsWithoutOverwritingStartup(t *testing.T) {
 	next.KeyEnabled = true
 	next.DirectH2Fallback = false
 	next.CacheEnabled = false
+	next.CacheAuto = false
 	next.HeaderKeepalive = false
 	next.TransportHosts = []string{"relay.example.com=http2/4"}
 	require.NoError(t, next.Validate())
@@ -43,6 +53,9 @@ func TestGatewayTuningPersistsWithoutOverwritingStartup(t *testing.T) {
 	require.True(t, svc.GatewayTuning().Defaults.CacheEnabled)
 	require.True(t, initial.Values.HeaderKeepalive)
 	require.NoError(t, NewSettingService(repo, cfg).LoadGatewayTuning(ctx))
+	require.False(t, cfg.Tuning().IncrementalEnabled)
+	require.False(t, cfg.Tuning().CacheAuto)
+	g.OpenAIHTTPContinuationTargets = nil
 	require.False(t, cfg.Tuning().HeaderKeepalive)
 	require.False(t, cfg.Tuning().DirectH2Fallback)
 	require.Equal(t, 4, cfg.Tuning().Policies["relay.example.com"].Shards)

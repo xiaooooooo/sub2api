@@ -1299,23 +1299,6 @@ type PreviewFromCRSRequest struct {
 	Password string `json:"password" binding:"required"`
 }
 
-func (h *AccountHandler) ProbeUpstreamCompatibility(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	var req struct {
-		Model string `json:"model" binding:"required,max=256"`
-	}
-	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil {
-		response.BadRequest(c, "Invalid account or model")
-		return
-	}
-	result, err := h.accountTestService.ProbeUpstreamCompatibility(c.Request.Context(), id, req.Model)
-	if err != nil {
-		response.BadRequest(c, err.Error())
-		return
-	}
-	response.Success(c, result)
-}
-
 // Test handles testing account connectivity with SSE streaming
 // POST /api/v1/admin/accounts/:id/test
 func (h *AccountHandler) Test(c *gin.Context) {

@@ -29,24 +29,34 @@ var upstreamGzipSlots = make(chan struct{}, upstreamGzipConcurrency)
 // before they are written to the wire. Compressing at the transport boundary
 // keeps redirects and provider fallbacks on the original replayable body.
 type upstreamRequestGzipTransport struct {
-	base     http.RoundTripper
-	upstream *httpUpstreamService
+	base      http.RoundTripper
+	upstream  *httpUpstreamService
+	accountID int64
 }
 
 func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	tuning := t.upstream.cfg.Tuning()
-	out := t.upstream.gzipRequestWithSettings(req, tuning)
+	out := t.upstream.gzipRequestWithSettings(req, tuning, t.accountID)
 	resp, err := t.base.RoundTrip(out)
-	if err != nil || out == req || tuning.GzipMode != "auto" || req.Context().Err() != nil {
+	if err != nil || out == req || req.Context().Err() != nil {
 		return resp, err
 	}
-	if !upstreamRejectedGzip(resp) || req.Context().Err() != nil {
+	rejected := upstreamRejectedGzip(resp)
+	if !rejected {
+		t.upstream.cfg.GatewayPauses.Observe(gzipTarget(req, t.accountID), "not_rejected")
+		return resp, nil
+	}
+	if tuning.GzipMode != "auto" {
+		t.upstream.cfg.GatewayPauses.Observe(gzipTarget(req, t.accountID), "rejected")
+		return resp, nil
+	}
+	if req.Context().Err() != nil {
 		return resp, nil
 	}
 
 	// Remember only explicit rejections. A transport error can arrive after
 	// generation has started and must never cause a second POST here.
-	t.upstream.gzipUnsupported.SetDefault(gzipOrigin(req), true)
+	t.upstream.cfg.GatewayPauses.Record(gzipTarget(req, t.accountID), time.Now().Add(time.Hour))
 	plain := req.Clone(req.Context())
 	plain.Body, err = req.GetBody()
 	if err != nil {
@@ -57,8 +67,8 @@ func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Respo
 	return t.base.RoundTrip(plain)
 }
 
-func gzipOrigin(req *http.Request) string {
-	return strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
+func gzipTarget(req *http.Request, accountID int64) config.PauseTarget {
+	return config.PauseTarget{Feature: "gzip", AccountID: accountID, Host: strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)}
 }
 
 func upstreamRejectedGzip(resp *http.Response) bool {
@@ -149,7 +159,7 @@ func explicitGzipRejection(message string) bool {
 // httpClientWithGzip wraps client with a gzip request-body transport when the
 // host allowlist or automatic mode is configured. The transport and its connection pool are
 // shared with the original client.
-func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Client {
+func (s *httpUpstreamService) httpClientWithGzip(client *http.Client, accountID int64) *http.Client {
 	if client == nil || s.cfg == nil || s.cfg.Tuning().GzipMode == "off" {
 		return client
 	}
@@ -161,14 +171,14 @@ func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Clie
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	clone.Transport = &upstreamRequestGzipTransport{base: base, upstream: s}
+	clone.Transport = &upstreamRequestGzipTransport{base: base, upstream: s, accountID: accountID}
 	return &clone
 }
 
 // gzipRequestWithSettings returns req unchanged unless it is a replayable JSON
 // body addressed to an eligible host and gzip saves at least 10% of the
 // bytes. The original body is never consumed on a skip.
-func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning *config.GatewayTuning) *http.Request {
+func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning *config.GatewayTuning, accountID int64) *http.Request {
 	if req == nil || req.URL == nil || req.Body == nil || req.GetBody == nil {
 		return req
 	}
@@ -176,7 +186,7 @@ func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning 
 		return req
 	}
 	if tuning.GzipMode == "auto" {
-		if _, skip := s.gzipUnsupported.Get(gzipOrigin(req)); skip {
+		if s.cfg.GatewayPauses.Active(gzipTarget(req, accountID)) {
 			return req
 		}
 	} else if tuning.GzipMode != "list" || !upstreamGzipHostAllowed(req.URL.Hostname(), tuning.GzipHosts) {

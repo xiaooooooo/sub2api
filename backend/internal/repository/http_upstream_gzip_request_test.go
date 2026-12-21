@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 
 func newGzipTestService(hosts ...string) *httpUpstreamService {
 	cfg := &config.Config{Gateway: config.GatewayConfig{UpstreamGzipRequestHosts: hosts}}
+	cfg.GatewayPauses = &config.GatewayPauses{}
 	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
 	if !ok {
 		panic("unexpected HTTP upstream implementation in gzip test")
@@ -75,11 +77,15 @@ func TestUpstreamGzipAutoFallback(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
 	})
-	client := svc.httpClientWithGzip(&http.Client{Transport: base})
-	for i, host := range []string{"api.test", "API.test", "api.test:8443", "new.test", "api.test"} {
-		req := newGzipJSONRequest(t, host, body)
+	for i, host := range []string{"api.test", "API.test", "api.test:8443", "new.test", "api.test", "api.test"} {
+		accountID := int64(1)
 		if i == 4 {
-			svc.gzipUnsupported.Delete(gzipOrigin(req)) // simulate expiry
+			accountID = 2
+		}
+		client := svc.httpClientWithGzip(&http.Client{Transport: base}, accountID)
+		req := newGzipJSONRequest(t, host, body)
+		if i == 5 {
+			svc.cfg.GatewayPauses.Record(gzipTarget(req, accountID), time.Now().Add(-time.Second))
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -90,7 +96,7 @@ func TestUpstreamGzipAutoFallback(t *testing.T) {
 			t.Fatalf("unexpected status %d", resp.StatusCode)
 		}
 	}
-	if got := strings.Join(encodings, ","); got != "gzip,,,gzip,gzip,gzip" {
+	if got := strings.Join(encodings, ","); got != "gzip,,,gzip,gzip,gzip,gzip" {
 		t.Fatalf("unexpected encodings %q", got)
 	}
 }
@@ -123,10 +129,10 @@ func TestUpstreamGzipEncodedErrors(t *testing.T) {
 			})
 			req := newGzipJSONRequest(t, "api.test", gzipRepeatableJSON())
 			req.Header.Set("Accept-Encoding", "gzip")
-			resp, err := svc.httpClientWithGzip(&http.Client{Transport: base}).Do(req)
+			resp, err := svc.httpClientWithGzip(&http.Client{Transport: base}, 1).Do(req)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, resp.Body.Close()) })
-			_, remembered := svc.gzipUnsupported.Get(gzipOrigin(req))
+			remembered := svc.cfg.GatewayPauses.Active(gzipTarget(req, 1))
 			require.Equal(t, tc.retry, remembered)
 			if tc.retry {
 				require.Equal(t, []string{"gzip", ""}, encodings)
@@ -185,7 +191,7 @@ func TestUpstreamGzipAutoRetryPolicy(t *testing.T) {
 				reader.Reset(tc.message)
 				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(reader)}, nil
 			})
-			client := svc.httpClientWithGzip(&http.Client{Transport: base})
+			client := svc.httpClientWithGzip(&http.Client{Transport: base}, 1)
 			resp, err := client.Do(newGzipJSONRequest(t, "api.test", gzipRepeatableJSON()))
 			if calls != tc.wantCalls || (err != nil) != (tc.status == 0) {
 				t.Fatalf("calls=%d err=%v", calls, err)
@@ -214,7 +220,7 @@ func TestUpstreamGzipAutoConcurrent(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
 	})
-	client := svc.httpClientWithGzip(&http.Client{Transport: base})
+	client := svc.httpClientWithGzip(&http.Client{Transport: base}, 1)
 	var wg sync.WaitGroup
 	for range 16 {
 		req := newGzipJSONRequest(t, "api.test", gzipRepeatableJSON())
@@ -269,7 +275,7 @@ func TestGzipUpstreamRequestBodyCompresses(t *testing.T) {
 	body := gzipRepeatableJSON()
 	req := newGzipJSONRequest(t, "opencode.ai", body)
 
-	out := svc.gzipRequestWithSettings(req, svc.cfg.Tuning())
+	out := svc.gzipRequestWithSettings(req, svc.cfg.Tuning(), 1)
 	if out == req {
 		t.Fatal("expected the request to be compressed")
 	}
@@ -364,7 +370,7 @@ func TestGzipUpstreamRequestBodySkips(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := tt.req(t)
-			if out := tt.svc.gzipRequestWithSettings(req, tt.svc.cfg.Tuning()); out != req {
+			if out := tt.svc.gzipRequestWithSettings(req, tt.svc.cfg.Tuning(), 1); out != req {
 				t.Fatalf("%s: request should not be compressed", tt.name)
 			}
 		})

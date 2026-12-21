@@ -24,6 +24,12 @@ func TestHTTPContinuationForward(t *testing.T) {
 			if mode != "disabled" {
 				svc.cfg.Gateway.OpenAIHTTPContinuationTargets = []string{"example.com/gpt-6.3-astra"}
 			}
+			tuning := svc.cfg.GatewayDefaults()
+			tuning.IncrementalEnabled = mode != "disabled"
+			if mode != "disabled" {
+				tuning.IncrementalTargets = []string{"example.com/gpt-6.3-astra"}
+			}
+			svc.cfg.PublishTuning(tuning)
 			account := &Account{ID: 156, Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"api_key": "test", "base_url": "https://example.com/v1"}, Extra: map[string]any{"openai_responses_supported": true}}
 			session := "probe"
 			owner := int64(2)

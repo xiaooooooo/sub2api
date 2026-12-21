@@ -21,6 +21,7 @@ type GatewayTuning struct {
 	KeyHeartbeat       bool     `json:"key_heartbeat"`
 	MaxSwitches        int      `json:"max_switches"`
 	CacheEnabled       bool     `json:"cache_enabled"`
+	CacheAuto          bool     `json:"cache_auto"`
 	CacheHosts         []string `json:"cache_hosts"`
 	IncrementalEnabled bool     `json:"incremental_enabled"`
 	IncrementalTargets []string `json:"incremental_targets"`
@@ -77,8 +78,9 @@ func (c *Config) GatewayDefaults() GatewayTuning {
 		KeyWaitSeconds:     30,
 		MaxSwitches:        switches,
 		CacheEnabled:       len(g.OpenAIRelaySessionHosts) > 0,
+		CacheAuto:          true,
 		CacheHosts:         append([]string{}, g.OpenAIRelaySessionHosts...),
-		IncrementalEnabled: len(g.OpenAIHTTPContinuationTargets) > 0,
+		IncrementalEnabled: false,
 		IncrementalTargets: append([]string{}, g.OpenAIHTTPContinuationTargets...),
 		GzipMode:           gzip,
 		GzipHosts:          append([]string{}, g.UpstreamGzipRequestHosts...),
@@ -162,7 +164,7 @@ func (t *GatewayTuning) Validate() error {
 	if t.GzipMode != "auto" && t.GzipMode != "off" && t.GzipMode != "list" {
 		return fmt.Errorf("gzip_mode: auto / list / off")
 	}
-	if t.CacheEnabled && len(t.CacheHosts) == 0 || t.IncrementalEnabled && len(t.IncrementalTargets) == 0 || t.GzipMode == "list" && len(t.GzipHosts) == 0 {
+	if t.CacheEnabled && !t.CacheAuto && len(t.CacheHosts) == 0 || t.IncrementalEnabled && len(t.IncrementalTargets) == 0 || t.GzipMode == "list" && len(t.GzipHosts) == 0 {
 		return fmt.Errorf("启用名单模式时请至少添加一条规则")
 	}
 	for name, list := range map[string][]string{"cache_hosts": t.CacheHosts, "gzip_hosts": t.GzipHosts, "incremental_targets": t.IncrementalTargets, "transport_hosts": t.TransportHosts} {

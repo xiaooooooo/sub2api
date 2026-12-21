@@ -27,6 +27,7 @@ async function setup(transport: string[] = []) {
     key_heartbeat: false,
     max_switches: 1,
     cache_enabled: true,
+    cache_auto: false,
     cache_hosts: [
       'relay.example.com'
     ],
@@ -167,96 +168,50 @@ it('requires an exact model, preserves its case and ports, and excludes HTTP fro
   wrapper.unmount()
 })
 
-it('runs probes only on request, keeps existing pool rules and stages verified targets until save', async () => {
-  const { wrapper, button } = await setup(['relay.example.com=http2/2'])
-  api.list.mockResolvedValueOnce(page(['https://relay.example.com', 'https://next.example:8443', 'http://skip.example']))
-  const details = wrapper.get('details')
-  details.element.open = true
-  await details.trigger('toggle')
-  await button('读取检测账号').trigger('click')
+it('refreshes real-traffic observations without losing the draft and lets automatic mode use an empty list', async () => {
+  const { wrapper, button, values } = await setup()
+  await wrapper.get('#cache_auto').trigger('click')
+  await wrapper.get('#cache_hosts').setValue('')
+  api.get.mockResolvedValueOnce({ data: { version: 2, values, pauses: [
+    { feature: 'cache', account_id: 13, host: 'https://relay.test', model: 'gpt-5.4', status: 'not_rejected', observed_at: '2026-12-28T11:00:00Z', until: '2027-01-04T11:00:00Z' },
+  ] } })
+  await button('刷新回退记录').trigger('click')
   await flushPromises()
-  const model = wrapper.get('input[aria-label="准确的上游模型名"]')
-  await model.setValue('Org/Test')
-  expect(api.post).not.toHaveBeenCalled()
-  const good = { host: 'relay.example.com', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
-  api.post.mockResolvedValueOnce({ data: good }).mockResolvedValueOnce({
-    data: { ...good, host: 'next.example:8443', continuation: 'mismatch', gzip: 'http_415' },
-  })
-  await button('检测全部 2 个账号（最多 6 次请求）').trigger('click')
-  await flushPromises()
-  expect(api.post).toHaveBeenCalledTimes(2)
-  expect(api.post).toHaveBeenCalledWith('/admin/accounts/1/upstream-compatibility', { model: 'Org/Test' }, expect.anything())
-  expect(wrapper.text()).toContain('口令不符')
-  expect(wrapper.text()).toContain('HTTP 415')
-  await button('将 3 条建议填入草稿').trigger('click')
-  expect(api.put).not.toHaveBeenCalled()
-  await model.setValue('Other')
-  expect(wrapper.text()).not.toContain('口令不符')
-  await wrapper.get('#h2_fallback').trigger('click')
+  expect(wrapper.text()).toContain('https://relay.test #13')
+  expect(wrapper.text()).toContain('gpt-5.4')
+  expect(wrapper.text()).toContain('未见明确拒绝')
   await button('保存网关设置').trigger('click')
   await flushPromises()
-  expect(api.put.mock.calls[0][1].values).toMatchObject({
-    transport_hosts: ['relay.example.com=http2/2', 'next.example=http2'], gzip_hosts: [],
-    incremental_targets: ['relay.example.com/Org/Test'], incremental_enabled: false, h2_fallback: false,
-  })
+  expect(api.put.mock.calls[0][1]).toMatchObject({ version: 0, values: { cache_auto: true, cache_hosts: [], incremental_enabled: false } })
   wrapper.unmount()
 })
 
-it('withholds shared rules when a second account has failed the probe', async () => {
+it('shows real-traffic fallback records without sending upstream compatibility probes', async () => {
   const { wrapper, button } = await setup()
-  api.list.mockResolvedValueOnce(page(['https://a.example', 'https://a.example']))
-  const details = wrapper.get('details')
-  details.element.open = true
-  await details.trigger('toggle')
-  await button('读取检测账号').trigger('click')
+  expect(wrapper.text()).toContain('兼容性只依据真实用户请求被动观察')
+  expect(wrapper.text()).toContain('不会自动检测上游兼容性')
+  expect(wrapper.findComponent({ name: 'UpstreamCompatibility' }).exists()).toBe(true)
+  expect(api.post).not.toHaveBeenCalled()
+  await button('刷新回退记录').trigger('click')
   await flushPromises()
-  await wrapper.get('#gzip_mode').setValue('list')
-  await wrapper.get('input[aria-label="准确的上游模型名"]').setValue('Test')
-  const good = { host: 'a.example', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
-  api.post.mockResolvedValueOnce({ data: good }).mockRejectedValueOnce(new Error('Timeout'))
-  await button('检测全部 2 个账号（最多 6 次请求）').trigger('click')
-  await flushPromises()
-  expect(button('将 0 条建议填入草稿').attributes('disabled')).toBeDefined()
-  api.post.mockResolvedValueOnce({ data: good })
-  await wrapper.findAll('tbody button')[1].trigger('click')
-  await flushPromises()
-  await button('将 3 条建议填入草稿').trigger('click')
-  expect(wrapper.get<HTMLTextAreaElement>('#gzip_hosts').element.value).toBe('a.example')
-  expect(api.put).not.toHaveBeenCalled()
+  expect(api.post).not.toHaveBeenCalled()
+  expect(api.get).toHaveBeenCalledWith('/admin/settings/gateway-tuning')
   wrapper.unmount()
 })
 
-it('discards stale passes and late responses when stopping a new batch', async () => {
-  const { wrapper, button } = await setup()
+it('loads host rules without sending upstream compatibility requests', async () => {
+  const { wrapper, open, button } = await setup()
   api.list.mockResolvedValueOnce({ pages: 1, items: [
     { id: 1, name: 'default', credentials: {} },
     { id: 2, name: 'custom', credentials: { base_url: 'https://a.example' } },
     { id: 3, name: 'shadow', parent_account_id: 2, credentials: { base_url: 'https://a.example' } },
   ] })
-  const details = wrapper.get('details')
-  details.element.open = true
-  await details.trigger('toggle')
-  await button('读取检测账号').trigger('click')
+  await open('transport_hosts')
+  await button('一键全选').trigger('click')
   await flushPromises()
-  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
-  expect(wrapper.text()).toContain('api.openai.com')
-  await wrapper.get('input[aria-label="准确的上游模型名"]').setValue('Test')
-  const good = { host: 'api.openai.com', baseline: 'ok', protocol: 'http2', continuation: 'ok', gzip: 'ok' }
-  api.post.mockResolvedValueOnce({ data: good }).mockResolvedValueOnce({ data: { ...good, host: 'a.example' } })
-  const all = '检测全部 2 个账号（最多 6 次请求）'
-  await button(all).trigger('click')
-  await flushPromises()
-  expect(wrapper.text()).toContain('将 4 条建议填入草稿')
-  api.post.mockImplementationOnce((_path, _body, { signal }) => new Promise(resolve => {
-    signal.addEventListener('abort', () => resolve({ data: good }))
-  }))
-  await button(all).trigger('click')
-  await button('停止检测').trigger('click')
-  await flushPromises()
-  expect(api.post).toHaveBeenCalledTimes(3)
-  expect(wrapper.get('tbody').text()).not.toContain('通过')
-  expect(wrapper.text()).not.toContain('条建议填入草稿')
-  expect(button(all).attributes('disabled')).toBeUndefined()
+  expect(api.list).toHaveBeenCalled()
+  expect(api.post).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('不会自动检测上游兼容性')
   wrapper.unmount()
 })
 

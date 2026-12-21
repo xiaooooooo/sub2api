@@ -69,7 +69,8 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
 type Config struct {
-	gatewayLive *atomic.Pointer[GatewayTuning] `mapstructure:"-" json:"-" yaml:"-"`
+	gatewayLive   *atomic.Pointer[GatewayTuning] `mapstructure:"-" json:"-" yaml:"-"`
+	GatewayPauses *GatewayPauses                 `mapstructure:"-" json:"-" yaml:"-"`
 
 	Server                  ServerConfig                  `mapstructure:"server"`
 	Log                     LogConfig                     `mapstructure:"log"`
@@ -2085,6 +2086,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	cfg.Security.ForwardedClientIPHeaders = forwardedClientIPHeaders
 	cfg.gatewayLive = &atomic.Pointer[GatewayTuning]{}
+	cfg.GatewayPauses = &GatewayPauses{}
 	cfg.SetForwardedClientIPSettings(cfg.Security.TrustForwardedIPForAPIKeyACL, forwardedClientIPHeaders)
 	cfg.Log.Level = strings.ToLower(strings.TrimSpace(cfg.Log.Level))
 	cfg.Log.Format = strings.ToLower(strings.TrimSpace(cfg.Log.Format))

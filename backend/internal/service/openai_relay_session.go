@@ -3,8 +3,11 @@ package service
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -24,7 +27,11 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 		c.Set(openAIRelayCacheKeyInjected, false)
 		c.Set(openAIRelayCacheDecision, "skipped")
 	}
-	if s == nil || s.cfg == nil || !s.cfg.Tuning().CacheEnabled || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+	if s == nil || s.cfg == nil || c == nil || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+		return body, ""
+	}
+	tuning := s.cfg.Tuning()
+	if !tuning.CacheEnabled {
 		return body, ""
 	}
 	apiKeyID := getAPIKeyIDFromContext(c)
@@ -35,22 +42,37 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	if err != nil || !isCustomOpenAITierEndpoint(target) || !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
 		return body, ""
 	}
-	for _, host := range s.cfg.Tuning().CacheHosts {
-		if strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname()) {
-			updated, id, decision := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, preserveBody)
-			c.Set(openAIRelayCacheKeyInjected, decision == "injected")
-			c.Set(openAIRelayCacheDecision, decision)
-			return updated, id
-		}
+	auto := tuning.CacheAuto && endpoint.Scheme == "https" && endpoint.Hostname() != "" && endpoint.User == nil
+	if !auto && !slices.ContainsFunc(tuning.CacheHosts, func(host string) bool {
+		return strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname())
+	}) {
+		return body, ""
 	}
-	return body, ""
-}
-
-func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, preserveBody bool) (wire []byte, id string, decision string) {
 	fields, direct, ok := scanOpenAISessionRootFields(body)
 	if !ok || !direct || !shouldAutoInjectPromptCacheKeyForCompat(fields.model.String()) {
-		return body, "", "unsupported"
+		c.Set(openAIRelayCacheDecision, "unsupported")
+		return body, ""
 	}
+	paused := !preserveBody && !fields.promptCacheKey.Exists() && s.cfg.GatewayPauses.Active(relayCacheTarget(account.ID, endpoint, fields.model.String()))
+	updated, id, decision := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, fields, preserveBody || paused)
+	if paused {
+		decision = "paused"
+	}
+	c.Set(openAIRelayCacheKeyInjected, decision == "injected")
+	c.Set(openAIRelayCacheDecision, decision)
+	return updated, id
+}
+
+func relayCacheTarget(accountID int64, endpoint *url.URL, model string) config.PauseTarget {
+	return config.PauseTarget{Feature: "cache", AccountID: accountID, Host: strings.ToLower(endpoint.Scheme + "://" + endpoint.Host), Model: model}
+}
+
+func (s *OpenAIGatewayService) pauseRelayCacheKey(accountID int64, endpoint *url.URL, body []byte) {
+	target := relayCacheTarget(accountID, endpoint, gjson.GetBytes(body, "model").String())
+	s.cfg.GatewayPauses.Record(target, time.Now().Add(24*time.Hour))
+}
+
+func prepareOpenAIRelaySession(apiKeyID int64, seed string, body []byte, fields openAISessionRootFields, preserveBody bool) (wire []byte, id string, decision string) {
 	if seed == "" && fields.promptCacheKey.Type == gjson.String {
 		seed = strings.TrimSpace(fields.promptCacheKey.String())
 	}

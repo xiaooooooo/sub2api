@@ -1287,13 +1287,20 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			// Injection only changed the wire body. Retry the original bytes once
 			// on this account, retaining the same isolated session headers.
-			if !skipRelayCacheKey && rejectedRelayCacheKey(resp.StatusCode, respBody) {
+			cacheKeyRejected := !skipRelayCacheKey && rejectedRelayCacheKey(resp.StatusCode, respBody)
+			if c.GetBool(openAIRelayCacheKeyInjected) && !cacheKeyRejected {
+				s.cfg.GatewayPauses.Observe(relayCacheTarget(account.ID, upstreamReq.URL, requestView.Model), "not_rejected")
+			}
+			if cacheKeyRejected {
 				if timing != nil {
 					timing.cacheKeyRejected = true
 				}
-				if c.GetBool(openAIRelayCacheKeyInjected) && rejectedFieldRetryState.budget.take() {
-					skipRelayCacheKey = true
-					continue
+				if c.GetBool(openAIRelayCacheKeyInjected) {
+					s.pauseRelayCacheKey(account.ID, upstreamReq.URL, body)
+					if rejectedFieldRetryState.budget.take() {
+						skipRelayCacheKey = true
+						continue
+					}
 				}
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {

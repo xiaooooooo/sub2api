@@ -132,7 +132,7 @@ func TestOpenAITransportHostAndProxy(t *testing.T) {
 }
 
 func TestDirectHTTP2Fallback(t *testing.T) {
-	cfg := &config.Config{}
+	cfg := &config.Config{GatewayPauses: &config.GatewayPauses{}}
 	cfg.Gateway.OpenAIHTTP2.Enabled = true
 	cfg.Gateway.OpenAITransportHosts = []string{"relay.test=http2/2", "legacy.test=http1"}
 	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
@@ -181,6 +181,7 @@ func TestDirectHTTP2Fallback(t *testing.T) {
 				require.Equal(t, i, calls)
 			}
 			require.Equal(t, upstreamProtocolModeOpenAIH1Fallback, get(host+":443", profile).protocolMode)
+			require.True(t, cfg.GatewayPauses.Active(config.PauseTarget{Feature: "http2", Host: "https://" + host}))
 			require.Equal(t, upstreamProtocolModeOpenAIH2, get(host+":8443", profile).protocolMode)
 			require.Equal(t, upstreamProtocolModeOpenAIH2, get("other.test", profile).protocolMode)
 			require.Equal(t, upstreamProtocolModeOpenAIH1, get("legacy.test", profile).protocolMode)

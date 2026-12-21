@@ -17,6 +17,7 @@ type GatewayTuningSettings struct {
 	Version  int64                 `json:"version"`
 	Values   *config.GatewayTuning `json:"values"`
 	Defaults *config.GatewayTuning `json:"defaults,omitempty"`
+	Pauses   []config.GatewayPause `json:"pauses,omitempty"`
 }
 
 func (s *SettingService) LoadGatewayTuning(ctx context.Context) error {
@@ -29,6 +30,7 @@ func (s *SettingService) LoadGatewayTuning(ctx context.Context) error {
 	defaults := s.cfg.GatewayDefaults()
 	stored := GatewayTuningSettings{Values: &defaults}
 	if raw := values[gatewayTuningKey]; raw != "" {
+		// Missing fields inherit startup defaults. Explicitly saved switches win.
 		if err = json.Unmarshal([]byte(raw), &stored); err != nil {
 			return err
 		}
@@ -48,7 +50,7 @@ func (s *SettingService) GatewayTuning() GatewayTuningSettings {
 	s.gatewayMu.Lock()
 	defer s.gatewayMu.Unlock()
 	defaults := s.cfg.GatewayDefaults()
-	return GatewayTuningSettings{Version: s.gatewayVersion, Values: s.cfg.Tuning(), Defaults: &defaults}
+	return GatewayTuningSettings{Version: s.gatewayVersion, Values: s.cfg.Tuning(), Defaults: &defaults, Pauses: s.cfg.GatewayPauses.Snapshot()}
 }
 
 // Publish only after the single settings row is durable.

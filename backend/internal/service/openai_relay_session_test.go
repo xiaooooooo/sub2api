@@ -91,14 +91,23 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 func TestOpenAIRelaySessionPrefix(t *testing.T) {
 	first := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"}]}`)
 	later := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}`)
-	_, a, _ := prepareOpenAIRelaySession(10, "", first, false)
-	_, b, _ := prepareOpenAIRelaySession(10, "", later, false)
+	c := newOpenAIRejectedFieldTestContext(first)
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	svc.cfg.PublishTuning(config.GatewayTuning{CacheEnabled: true, CacheAuto: true})
+	account := newOpenAIRejectedFieldTestAccount()
+	const endpoint = "https://new.example/v1/responses"
+	c.Set("api_key", &APIKey{ID: 10})
+	_, a := svc.relaySession(c, account, endpoint, first, false)
+	_, b := svc.relaySession(c, account, endpoint, later, false)
 	require.NotEmpty(t, a)
 	require.Equal(t, a, b)
-	_, other, _ := prepareOpenAIRelaySession(11, "", later, false)
+	c.Set("api_key", &APIKey{ID: 11})
+	_, other := svc.relaySession(c, account, endpoint, later, false)
 	require.NotEqual(t, a, other)
-	_, unsupported, _ := prepareOpenAIRelaySession(10, "thread", []byte(`{"model":"gpt-4o"}`), false)
+	_, unsupported := svc.relaySession(c, account, endpoint, []byte(`{"model":"gpt-4o"}`), false)
 	require.Empty(t, unsupported)
+	_, insecure := svc.relaySession(c, account, "http://new.example/v1/responses", first, false)
+	require.Empty(t, insecure)
 }
 
 func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
@@ -165,6 +174,7 @@ func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
 		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))},
 	}}
 	svc := newOpenAIRejectedFieldTestService(upstream)
+	svc.cfg.GatewayPauses = &config.GatewayPauses{}
 	svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"compat.example"}
 	_, err := svc.Forward(ctx, c, newOpenAIRejectedFieldTestAccount(), body)
 	require.NoError(t, err)
@@ -176,6 +186,26 @@ func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
 	require.Equal(t, true, fields["relay_cache_key_rejected"])
 	require.Equal(t, false, fields["relay_cache_key_injected"])
 	require.Equal(t, "preserved", fields["relay_cache_decision"])
+	pauses := svc.cfg.GatewayPauses.Snapshot()
+	require.Len(t, pauses, 1)
+	account := newOpenAIRejectedFieldTestAccount()
+	endpoint := pauses[0].Host + "/v1/responses"
+	check := func(data []byte, expected string) {
+		wire, _ := svc.relaySession(c, account, endpoint, data, false)
+		require.Equal(t, expected, c.GetString(openAIRelayCacheDecision))
+		if expected != "injected" {
+			require.Equal(t, data, wire)
+		}
+	}
+	check(body, "paused")
+	check([]byte(`{"model":"gpt-5.4","prompt_cache_key":"user"}`), "existing")
+	check([]byte(`{"model":"gpt-5.3","input":"second"}`), "injected")
+	account.ID++
+	check(body, "injected")
+	account.ID--
+	svc.cfg.GatewayPauses.Record(pauses[0].PauseTarget, time.Now().Add(-time.Second))
+	check(body, "injected")
+	require.Empty(t, svc.cfg.GatewayPauses.Snapshot())
 }
 
 func TestOpenAIOutputTimingThresholds(t *testing.T) {
