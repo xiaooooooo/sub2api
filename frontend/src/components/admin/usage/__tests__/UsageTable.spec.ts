@@ -33,6 +33,8 @@ const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
 }
 
 const messages: Record<string, string> = {
+  'usage.cacheTotal': 'Cache',
+  'usage.cacheHitRate': 'Cache hit rate',
   'usage.outputTps': 'Output TPS',
   'admin.usage.userDeletedBadge': 'Deleted',
   'usage.costDetails': 'Cost Breakdown',
@@ -146,33 +148,38 @@ const baseImageRow = {
 
 describe('admin UsageTable tooltip', () => {
   it.each([
-    { input: 589, read: 179900, creation: 0, expected: '99.7%' },
-    { input: 200, read: 500, creation: 300, expected: '50.0%' },
-    { input: 100, read: 0, creation: 0, expected: '0.0%' },
-    { input: 0, read: 0, creation: 0, expected: '0.0%' },
-    { input: 0, read: 500, creation: 0, expected: '100.0%' },
+    { input: 13145, read: 132700, creation: 0, expected: '90.99%' },
+    { input: 589, read: 179900, creation: 0, expected: '99.67%' },
+    { input: 200, read: 500, creation: 300, expected: '50.00%' },
+    { input: 0, read: 500, creation: 0, expected: '100.00%' },
   ])('renders cache hit rate $expected for input=$input read=$read creation=$creation', ({ input, read, creation, expected }) => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', input_tokens: input, cache_read_tokens: read, cache_creation_tokens: creation, output_tokens: 10000 }],
-        columns: [{ key: 'cache_hit_rate', label: 'Cache hit rate' }],
+        columns: [{ key: 'tokens', label: 'Tokens' }],
+        showCacheHitRate: true,
       },
       global: { stubs: { EmptyState: true, Teleport: true } },
     })
-    expect(wrapper.text()).toContain(expected)
+    expect(wrapper.get('[title="Cache hit rate"]').text()).toBe(`Cache ${expected}`)
     wrapper.unmount()
   })
 
-  it('does not render a cache hit rate column when omitted from the page columns', () => {
+  it.each([
+    { input: 100, read: 0, creation: 0, enabled: true },
+    { input: 0, read: 0, creation: 0, enabled: true },
+    { input: 100, read: 0, creation: 500, enabled: true },
+    { input: 500, read: 1500, creation: 0, enabled: false },
+  ])('hides the cache badge for read=$read creation=$creation enabled=$enabled', ({ input, read, creation, enabled }) => {
     const wrapper = mount(UsageTable, {
       props: {
-        data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', input_tokens: 500, cache_read_tokens: 1500 }],
-        columns: [{ key: 'cost', label: 'Cost' }],
-        showAccountBilling: false,
+        data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', input_tokens: input, cache_read_tokens: read, cache_creation_tokens: creation }],
+        columns: [{ key: 'tokens', label: 'Tokens' }],
+        showCacheHitRate: enabled,
       },
       global: { stubs: { EmptyState: true, Teleport: true } },
     })
-    expect(wrapper.text()).not.toContain('75.0%')
+    expect(wrapper.find('[title="Cache hit rate"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -137,7 +137,7 @@ const UsageFiltersStub = defineComponent({
   template: '<div><span data-test="user-filter-label">{{ userKeyword }}</span><slot name="after-reset" /></div>',
 })
 const UsageTableStub = {
-  props: ['columns'],
+  props: ['columns', 'showCacheHitRate'],
   emits: ['userClick'],
   template: '<div data-test="usage-table"><button class="user-click" @click="$emit(\'userClick\', 2)">user</button></div>',
 }
@@ -213,7 +213,8 @@ describe('admin UsageView route filters', () => {
     expect(list).toHaveBeenCalledWith(expect.objectContaining({ user_id: 42 }), expect.anything())
     expect(wrapper.find('[data-test="user-filter-label"]').text()).toBe('route-user@test.com')
     const columns = wrapper.findComponent(UsageTableStub).props('columns').map((column: { key: string }) => column.key)
-    expect(columns.slice(columns.indexOf('tokens'), columns.indexOf('cost') + 1)).toEqual(['tokens', 'cache_hit_rate', 'cost'])
+    expect(columns).not.toContain('cache_hit_rate')
+    expect(wrapper.findComponent(UsageTableStub).props('showCacheHitRate')).toBe(true)
   })
 
   it('does not apply a stale routed user label after user_id changes', async () => {
