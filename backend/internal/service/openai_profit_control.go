@@ -344,7 +344,8 @@ func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx contex
 	if gatewayProfitControlGateActive(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
-	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID)
+	tier := openAIAccountPriorityTierFromContext(ctx)
+	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID, tier.promotedOwner(accountID))
 }
 
 // BindStickySessionAfterProfitAdmission records the terminally admitted
@@ -360,7 +361,16 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
-	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID)
+	return s.bindOpenAIStickyIfAvailable(ctx, groupID, sessionHash, accountID, 0)
+}
+
+// BindSelectedOpenAIStickySession carries the observed owner across a deferred
+// profit check or slot wait. A concurrent change must win over this selection.
+func (s *OpenAIGatewayService) BindSelectedOpenAIStickySession(ctx context.Context, groupID *int64, sessionHash string, selection *AccountSelectionResult) error {
+	if selection == nil || selection.Account == nil || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+		return nil
+	}
+	return s.bindOpenAIStickyIfAvailable(ctx, groupID, selection.SessionHashForBinding(sessionHash), selection.Account.ID, selection.promotedStickyOwner)
 }
 
 // ---- 可观测性：按分组累计计数 + 采样日志（无逐请求输出） ----

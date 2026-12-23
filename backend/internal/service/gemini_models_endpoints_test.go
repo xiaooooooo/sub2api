@@ -68,7 +68,7 @@ func TestSelectAccountForModelsEndpoints_PrefersAPIKeyOverVertex(t *testing.T) {
 	groupID := int64(8)
 	vertex := *vertexModelSyncTestAccount(nil)
 	vertex.ID = 18
-	apiKey := Account{ID: 19, Platform: PlatformGemini, Type: AccountTypeAPIKey, Priority: 9, Credentials: map[string]any{"api_key": "k"}}
+	apiKey := Account{ID: 19, Platform: PlatformGemini, Type: AccountTypeAPIKey, Priority: vertex.Priority, Credentials: map[string]any{"api_key": "k"}}
 	svc := newGeminiModelsEndpointsTestService([]Account{vertex, apiKey}, nil)
 
 	account, err := svc.SelectAccountForModelsEndpoints(context.Background(), &groupID)

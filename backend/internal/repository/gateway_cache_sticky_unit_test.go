@@ -33,6 +33,17 @@ func TestGatewayCacheStickyPair(t *testing.T) {
 	require.NoError(t, server.Set(legacy, "1"))
 	require.False(t, update(service.OpenAIStickyBind, 2))
 	require.True(t, update(service.OpenAIStickyBind, 1))
+	// A promotion replaces both keys atomically. A stale second promotion loses.
+	u.ReplaceableAccountID = 1
+	require.True(t, update(service.OpenAIStickyBind, 2))
+	require.False(t, update(service.OpenAIStickyBind, 3))
+	for _, key := range []string{primary, legacy} {
+		value, err := server.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, "2", value)
+	}
+	u.ReplaceableAccountID = 0
+	require.True(t, update(service.OpenAIStickySet, 1))
 	server.FastForward(10 * time.Second)
 	require.False(t, update(service.OpenAIStickyRefresh, 2))
 	require.Equal(t, 50*time.Second, server.TTL(legacy))

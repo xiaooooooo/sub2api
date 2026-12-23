@@ -131,7 +131,7 @@ func DeclaredModelsCover(declared []string, model string) bool {
 
 // SelectAccountForModelsEndpoints 只从未声明模型映射的 Gemini 账号中选择上游目录来源。
 //
-// 优先级：
+// 先按账号 Priority 升序选择，同一优先级内按以下顺序选择：
 //  1. 配置了 api_key 的 API Key 账号
 //  2. 不带 project_id 的 OAuth 账号（AI Studio OAuth）
 //  3. 显式标记为 ai_studio 的 OAuth 账号
@@ -140,8 +140,7 @@ func DeclaredModelsCover(declared []string, model string) bool {
 //  6. Vertex 服务账号（服务账号 JSON 认证，读取 Google 发布方模型列表）
 //  7. Vertex API Key 账号（列表接口不接受 API Key，只能返回内置列表）
 //
-// 在符合条件的账号中，Vertex 账号排在所有 AI Studio 兼容账号之后。
-// 同级账号按 priority、最近使用时间挑选。DeclaredModelIDs 非空时模型接口按声明的模型应答，不经过选号。
+// 同级同类型账号按最近使用时间挑选。DeclaredModelIDs 非空时模型接口按声明的模型应答，不经过选号。
 func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx context.Context, groupID *int64) (*Account, error) {
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformGemini, true)
 	if err != nil {
@@ -163,32 +162,15 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
 			continue
 		}
 
-		r1, r2 := modelsEndpointAccountRank(acc), modelsEndpointAccountRank(selected)
-		if r1 < r2 {
-			selected = acc
-			continue
-		}
-		if r1 > r2 {
-			continue
-		}
-
-		if acc.Priority < selected.Priority {
-			selected = acc
-		} else if acc.Priority == selected.Priority {
-			switch {
-			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
+		if acc.Priority != selected.Priority {
+			if acc.Priority < selected.Priority {
 				selected = acc
-			case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-				// keep selected
-			case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-				if acc.Type == AccountTypeOAuth && selected.Type != AccountTypeOAuth {
-					selected = acc
-				}
-			default:
-				if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-					selected = acc
-				}
 			}
+			continue
+		}
+		rank, currentRank := modelsEndpointAccountRank(acc), modelsEndpointAccountRank(selected)
+		if rank < currentRank || (rank == currentRank && s.isBetterGeminiAccount(acc, selected)) {
+			selected = acc
 		}
 	}
 

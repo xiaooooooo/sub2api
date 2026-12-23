@@ -92,26 +92,38 @@ func TestOpenAIGatewayService_ResponsesToolLoopKeepsStickyAccount(t *testing.T) 
 				groupID := int64(10)
 				cfg := &config.Config{}
 				cfg.Gateway.OpenAIWS.LBTopK = 1
+				accounts := []Account{
+					{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, GroupIDs: []int64{groupID}},
+					{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, GroupIDs: []int64{groupID}},
+				}
 				svc := &OpenAIGatewayService{
-					accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{
-						{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 100, GroupIDs: []int64{groupID}},
-						{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, GroupIDs: []int64{groupID}},
-					}},
+					accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
 					cfg:                cfg,
 					rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService(mode),
 					concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 				}
 				firstHash := svc.GenerateSessionHash(c, firstBody)
 				require.NotEmpty(t, firstHash)
-				svc.cache = &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + firstHash: 1}}
-				selection, decision, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", svc.GenerateSessionHash(c, nextBody), "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
-				require.NoError(t, err)
-				require.NotNil(t, selection)
-				if selection.ReleaseFunc != nil {
-					defer selection.ReleaseFunc()
+				nextHash := svc.GenerateSessionHash(c, nextBody)
+				require.Equal(t, firstHash, nextHash)
+				cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + firstHash: 1}}
+				svc.cache = cache
+				checkSelection := func(wantID int64, sticky bool) {
+					t.Helper()
+					selection, decision, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", nextHash, "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+					require.NoError(t, err)
+					require.NotNil(t, selection)
+					if selection.ReleaseFunc != nil {
+						defer selection.ReleaseFunc()
+					}
+					require.Equal(t, wantID, selection.Account.ID)
+					require.Equal(t, sticky, decision.StickySessionHit)
+					require.Equal(t, wantID, cache.sessionBindings["openai:"+firstHash])
 				}
-				require.Equal(t, int64(1), selection.Account.ID, "a reminder must not lose a healthy existing binding to the higher-priority account")
-				require.True(t, decision.StickySessionHit)
+				checkSelection(1, true)
+				accounts[0].Priority = 100
+				checkSelection(2, false)
+				checkSelection(2, true)
 			})
 		}
 	}

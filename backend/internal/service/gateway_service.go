@@ -668,6 +668,8 @@ type AccountSelectionResult struct {
 	stickySessionHit bool
 	// A temporary fallback may serve this request without owning future turns.
 	preserveStickyBinding bool
+	// The old owner may be replaced only after admission to a higher priority tier.
+	promotedStickyOwner int64
 	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
 	stickyInitialAccountID int64
 	// stickyInitialKnown 标记选号入口是否明确观测到了既有绑定状态（命中或确认不存在，非读取失败）。

@@ -364,12 +364,19 @@ func TestGenericCompositePool_LoadAwareSelectsAcrossPlatforms(t *testing.T) {
 	require.NotNil(t, selection)
 	require.EqualValues(t, 44402, selection.Account.ID, "priority 更小的 kimi 跨平台获胜，resolvePlatform 池分支不再报 candidate pool 错误")
 
-	// sticky 命中池内账号时正常复检通过。
+	// 低优先级绑定不能跳过更高优先级的跨平台账号。
 	sessionHash := "sessgenericpool05"
 	require.NoError(t, svc.BindStickySession(ctx, &groupID, sessionHash, 44401))
 	selection, err = svc.SelectAccountWithLoadAwareness(ctx, &groupID, sessionHash, model, nil, "", 0)
 	require.NoError(t, err)
-	require.EqualValues(t, 44401, selection.Account.ID, "池内 sticky 正常命中")
+	require.EqualValues(t, 44402, selection.Account.ID)
+
+	// 同优先级时保留粘性，复检仍须确认模型归属。
+	accounts[0].Priority = accounts[1].Priority
+	require.NoError(t, svc.BindStickySession(ctx, &groupID, sessionHash, 44401))
+	selection, err = svc.SelectAccountWithLoadAwareness(ctx, &groupID, sessionHash, model, nil, "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 44401, selection.Account.ID, "池内同级 sticky 正常命中")
 
 	// sticky 命中的账号不再 claim 模型：Layer 1.5 模型门拦下，回退负载感知选中
 	// 仍在 claim 的池内账号。

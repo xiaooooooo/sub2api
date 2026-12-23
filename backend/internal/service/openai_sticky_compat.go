@@ -164,6 +164,7 @@ const (
 
 type OpenAIStickyUpdate struct {
 	Operation               OpenAIStickyOperation
+	ReplaceableAccountID    int64
 	GroupID, AccountID      int64
 	Primary, Legacy         string
 	ReadLegacy, WriteLegacy bool
@@ -174,13 +175,13 @@ type openAIStickyAtomicCache interface {
 	UpdateOpenAISticky(ctx context.Context, update OpenAIStickyUpdate) (bool, error)
 }
 
-func (s *OpenAIGatewayService) updateSticky(ctx context.Context, groupID *int64, hash string, accountID int64, ttl time.Duration, op OpenAIStickyOperation) (handled bool, err error) {
+func (s *OpenAIGatewayService) updateSticky(ctx context.Context, groupID *int64, hash string, accountID int64, ttl time.Duration, op OpenAIStickyOperation, replaceableID int64) (handled bool, err error) {
 	cache, ok := s.cache.(openAIStickyAtomicCache)
 	if !ok {
 		return false, nil
 	}
 	u := OpenAIStickyUpdate{
-		Operation: op, GroupID: derefGroupID(groupID), AccountID: accountID,
+		ReplaceableAccountID: replaceableID, Operation: op, GroupID: derefGroupID(groupID), AccountID: accountID,
 		Primary: s.openAISessionCacheKey(hash), Legacy: s.openAILegacySessionCacheKey(ctx, hash),
 		ReadLegacy: s.openAISessionHashReadOldFallbackEnabled(), WriteLegacy: s.openAISessionHashDualWriteOldEnabled(),
 		TTL: ttl, LegacyTTL: s.openAIStickyLegacyTTL(ttl),
@@ -201,7 +202,7 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 		return nil
 	}
 
-	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickySet); handled {
+	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickySet, 0); handled {
 		return err
 	}
 	if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), primaryKey, accountID, ttl); err != nil {
@@ -224,12 +225,12 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 
 // Selections can finish out of order. Only the winner may populate the
 // migration key. Explicit BindStickySession calls retain force-bind semantics.
-func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, groupID *int64, sessionHash string, accountID, replaceableID int64) error {
 	if s == nil || (s.cfg != nil && !s.cfg.Tuning().Sticky) || s.cache == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return nil
 	}
 	ttl := s.openAIWSSessionStickyTTL()
-	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickyBind); handled {
+	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickyBind, replaceableID); handled {
 		return err
 	}
 	cache, atomicBind := s.cache.(GatewayStickySessionCompareCache)
@@ -245,7 +246,7 @@ func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, 
 		if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
 			return err
 		}
-		if current > 0 && current != accountID {
+		if current > 0 && current != accountID && current != replaceableID {
 			return nil
 		}
 	}
@@ -253,11 +254,15 @@ func (s *OpenAIGatewayService) bindOpenAIStickyIfAvailable(ctx context.Context, 
 		return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
 	}
 	gid := derefGroupID(groupID)
-	bound, err := cache.CompareAndBindSessionAccountID(ctx, gid, s.openAISessionCacheKey(sessionHash), accountID, nil, ttl)
+	var replaceable []int64
+	if replaceableID > 0 {
+		replaceable = []int64{replaceableID}
+	}
+	bound, err := cache.CompareAndBindSessionAccountID(ctx, gid, s.openAISessionCacheKey(sessionHash), accountID, replaceable, ttl)
 	if err != nil || !bound || legacy == "" || !s.openAISessionHashDualWriteOldEnabled() {
 		return err
 	}
-	written, err := cache.CompareAndBindSessionAccountID(ctx, gid, legacy, accountID, nil, s.openAIStickyLegacyTTL(ttl))
+	written, err := cache.CompareAndBindSessionAccountID(ctx, gid, legacy, accountID, replaceable, s.openAIStickyLegacyTTL(ttl))
 	if written {
 		openAIStickyLegacyDualWriteTotal.Add(1)
 	}
@@ -273,7 +278,7 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 		return nil
 	}
 
-	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickyRefresh); handled {
+	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, ttl, OpenAIStickyRefresh, 0); handled {
 		return err
 	}
 	err := s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), primaryKey, ttl)
@@ -313,7 +318,7 @@ func (s *OpenAIGatewayService) deleteOpenAIStickyIfBound(ctx context.Context, gr
 		return nil
 	}
 
-	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, 0, OpenAIStickyDelete); handled {
+	if handled, err := s.updateSticky(ctx, groupID, sessionHash, accountID, 0, OpenAIStickyDelete, 0); handled {
 		return err
 	}
 	gid := derefGroupID(groupID)

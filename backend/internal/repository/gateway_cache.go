@@ -89,7 +89,7 @@ if op == 'refresh' then
     if legacy == id then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
     return 1
 end
-if op == 'bind' and owner and owner ~= id then return 0 end
+if op == 'bind' and owner and owner ~= id and owner ~= ARGV[7] then return 0 end
 redis.call('SET', KEYS[1], id, 'PX', ARGV[3])
 if KEYS[2] and ARGV[6] == '1' then
     redis.call('SET', KEYS[2], id, 'PX', ARGV[4])
@@ -117,7 +117,7 @@ func (c *gatewayCache) UpdateOpenAISticky(ctx context.Context, u service.OpenAIS
 		return false, errors.New("unknown OpenAI sticky operation")
 	}
 	n, err := updateOpenAISticky.Run(ctx, c.rdb, keys, string(u.Operation), u.AccountID,
-		u.TTL.Milliseconds(), u.LegacyTTL.Milliseconds(), u.ReadLegacy, u.WriteLegacy).Int()
+		u.TTL.Milliseconds(), u.LegacyTTL.Milliseconds(), u.ReadLegacy, u.WriteLegacy, u.ReplaceableAccountID).Int()
 	return n == 1, err
 }
 

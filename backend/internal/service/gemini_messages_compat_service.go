@@ -140,14 +140,11 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 
 	cacheKey := "gemini:" + sessionHash
 
-	// 2. 尝试粘性会话命中
-	// Try sticky session hit
-	if account := s.tryStickySessionHit(ctx, groupID, sessionHash, cacheKey, requestedModel, excludedIDs, platform, useMixedScheduling); account != nil {
-		return account, nil
+	// 先取得本次请求的候选集，粘性只能决定同优先级内的顺序。
+	var stickyID int64
+	if sessionHash != "" && s.cache != nil {
+		stickyID, _ = s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
 	}
-
-	// 3. 查询可调度账户（强制平台模式：优先按分组查找，找不到再查全部）
-	// Query schedulable accounts (force platform mode: try group first, fallback to all)
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, platform, hasForcePlatform)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
@@ -160,10 +157,15 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 		}
 	}
 
-	// 4. 按优先级 + LRU 选择最佳账号
-	// Select best account by priority + LRU
-	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling)
-
+	if _, excluded := excludedIDs[stickyID]; stickyID > 0 && !excluded {
+		account, err := s.getSchedulableAccount(ctx, stickyID)
+		if err == nil && account != nil && (shouldClearStickySession(account, requestedModel) ||
+			(s.cfg.SimpleModeGroupIsolationEnabled() && !account.matchesSchedulingGroup(groupID))) {
+			_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
+			stickyID = 0
+		}
+	}
+	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling, stickyID)
 	if selected == nil {
 		if requestedModel != "" {
 			return nil, fmt.Errorf("no available Gemini accounts supporting model: %s", requestedModel)
@@ -171,13 +173,18 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 		return nil, errors.New("no available Gemini accounts")
 	}
 
-	// 5. 设置粘性会话绑定
-	// Set sticky session binding
-	if sessionHash != "" {
-		_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), cacheKey, selected.ID, geminiStickySessionTTL)
+	hydrated, err := s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
+	if err != nil {
+		return nil, err
 	}
-
-	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
+	if sessionHash != "" && s.cache != nil {
+		if selected.ID == stickyID {
+			_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
+		} else {
+			_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), cacheKey, selected.ID, geminiStickySessionTTL)
+		}
+	}
+	return hydrated, nil
 }
 
 // resolvePlatformAndSchedulingMode 解析目标平台和调度模式。
@@ -209,70 +216,6 @@ func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingMode(ctx conte
 
 	// 无分组时只使用原生 gemini 平台
 	return PlatformGemini, true, false, nil
-}
-
-// tryStickySessionHit 尝试从粘性会话获取账号。
-// 如果命中且账号可用则返回账号；如果账号不可用则清理会话并返回 nil。
-//
-// tryStickySessionHit attempts to get account from sticky session.
-// Returns account if hit and usable; clears session and returns nil if account unavailable.
-func (s *GeminiMessagesCompatService) tryStickySessionHit(
-	ctx context.Context,
-	groupID *int64,
-	sessionHash, cacheKey, requestedModel string,
-	excludedIDs map[int64]struct{},
-	platform string,
-	useMixedScheduling bool,
-) *Account {
-	if sessionHash == "" {
-		return nil
-	}
-
-	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
-	if err != nil || accountID <= 0 {
-		return nil
-	}
-
-	if _, excluded := excludedIDs[accountID]; excluded {
-		return nil
-	}
-
-	account, err := s.getSchedulableAccount(ctx, accountID)
-	if err != nil {
-		return nil
-	}
-
-	// 检查账号是否需要清理粘性会话
-	// Check if sticky session should be cleared
-	if shouldClearStickySession(account, requestedModel) || (s.cfg.SimpleModeGroupIsolationEnabled() && !account.matchesSchedulingGroup(groupID)) {
-		_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
-		return nil
-	}
-
-	// 验证账号是否可用于当前请求
-	// Verify account is usable for current request
-	if !s.isAccountUsableForRequest(ctx, account, requestedModel, platform, useMixedScheduling) {
-		return nil
-	}
-
-	// 刷新会话 TTL 并返回账号
-	// Refresh session TTL and return account
-	_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
-	return account
-}
-
-// isAccountUsableForRequest 检查账号是否可用于当前请求。
-// 验证：模型调度、模型支持、平台匹配、速率限制预检。
-//
-// isAccountUsableForRequest checks if account is usable for current request.
-// Validates: model scheduling, model support, platform matching, rate limit precheck.
-func (s *GeminiMessagesCompatService) isAccountUsableForRequest(
-	ctx context.Context,
-	account *Account,
-	requestedModel, platform string,
-	useMixedScheduling bool,
-) bool {
-	return s.isAccountUsableForRequestWithPrecheck(ctx, account, requestedModel, platform, useMixedScheduling, nil)
 }
 
 func (s *GeminiMessagesCompatService) isAccountUsableForRequestWithPrecheck(
@@ -354,6 +297,7 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	excludedIDs map[int64]struct{},
 	platform string,
 	useMixedScheduling bool,
+	stickyID int64,
 ) *Account {
 	var selected *Account
 	precheckResult := s.buildPreCheckUsageResultMap(ctx, accounts, requestedModel)
@@ -377,6 +321,12 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 			continue
 		}
 
+		if acc.Priority == selected.Priority && (acc.ID == stickyID || selected.ID == stickyID) {
+			if acc.ID == stickyID {
+				selected = acc
+			}
+			continue
+		}
 		if s.isBetterGeminiAccount(acc, selected) {
 			selected = acc
 		}

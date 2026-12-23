@@ -162,11 +162,19 @@ func TestSelectAccountWithSchedulerForImages_UnspecifiedSizePreferenceOrder(t *t
 		want     int64
 	}{
 		{
+			name: "account priority before unrestricted size",
+			accounts: []Account{
+				newOpenAIImageSizeTestAccount(81024, 0, "1K"),
+				newOpenAIImageSizeTestAccount(81025, 9),
+			},
+			want: 81024,
+		},
+		{
 			name: "unrestricted first",
 			accounts: []Account{
 				newOpenAIImageSizeTestAccount(81021, 0, "4K"),
 				newOpenAIImageSizeTestAccount(81022, 0, "1K", "2K"),
-				newOpenAIImageSizeTestAccount(81023, 9),
+				newOpenAIImageSizeTestAccount(81023, 0),
 			},
 			want: 81023,
 		},
@@ -174,7 +182,7 @@ func TestSelectAccountWithSchedulerForImages_UnspecifiedSizePreferenceOrder(t *t
 			name: "then 4K",
 			accounts: []Account{
 				newOpenAIImageSizeTestAccount(81031, 0, "1K", "2K"),
-				newOpenAIImageSizeTestAccount(81032, 9, "2K", "4K"),
+				newOpenAIImageSizeTestAccount(81032, 0, "2K", "4K"),
 			},
 			want: 81032,
 		},
@@ -182,7 +190,7 @@ func TestSelectAccountWithSchedulerForImages_UnspecifiedSizePreferenceOrder(t *t
 			name: "then 2K",
 			accounts: []Account{
 				newOpenAIImageSizeTestAccount(81041, 0, "1K"),
-				newOpenAIImageSizeTestAccount(81042, 9, "2K"),
+				newOpenAIImageSizeTestAccount(81042, 0, "2K"),
 			},
 			want: 81042,
 		},
@@ -414,7 +422,7 @@ func TestSelectAccountWithSchedulerForImages_StickyAccountUnderSizeRouting(t *te
 			sessionHash := "image-size-sticky"
 			accounts := []Account{
 				newOpenAIImageSizeTestAccount(81071, 0),
-				newOpenAIImageSizeTestAccount(81072, 9, "1K", "2K"),
+				newOpenAIImageSizeTestAccount(81072, 0, "1K", "2K"),
 			}
 			for i := range accounts {
 				accounts[i].GroupIDs = []int64{groupID}

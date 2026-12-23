@@ -55,7 +55,11 @@ func TestLegacySchedulerDecision_StickySessionLayer(t *testing.T) {
 			name = "priority_lru"
 		}
 		t.Run(name, func(t *testing.T) {
-			svc := newLegacySchedulerDecisionTestService(newLegacySchedulerDecisionTestAccounts(groupID, true), loadBatch, schedulerTestConcurrencyCache{})
+			accounts := newLegacySchedulerDecisionTestAccounts(groupID, true)
+			accounts[1].Priority = accounts[0].Priority
+			now := time.Now()
+			accounts[1].LastUsedAt = &now
+			svc := newLegacySchedulerDecisionTestService(accounts, loadBatch, schedulerTestConcurrencyCache{})
 			sessionHash := "legacy-sticky-session"
 			require.NoError(t, svc.setStickySessionAccountID(ctx, &groupID, sessionHash, 38102, time.Hour))
 
@@ -67,7 +71,7 @@ func TestLegacySchedulerDecision_StickySessionLayer(t *testing.T) {
 			require.NotNil(t, selection)
 			require.NotNil(t, selection.Account)
 			releaseLegacySchedulerDecisionSelection(selection)
-			require.Equal(t, int64(38102), selection.Account.ID, "sticky binding must win over priority order")
+			require.Equal(t, int64(38102), selection.Account.ID, "sticky binding must win over LRU within a priority")
 			require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
 			require.True(t, decision.StickySessionHit)
 			require.False(t, decision.StickyPreviousHit)
@@ -107,6 +111,7 @@ func TestLegacySchedulerDecision_WebSocketProbePreservesHTTPBinding(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			accounts := newLegacySchedulerDecisionTestAccounts(groupID, false)
+			accounts[1].Priority = accounts[0].Priority
 			for i := range accounts {
 				accounts[i].Type = AccountTypeOAuth
 				accounts[i].Extra = map[string]any{mode: OpenAIWSIngressModeOff}
@@ -208,13 +213,26 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 	groupID := int64(38110)
 	responseID := "resp_legacy_route"
 
-	t.Run("routes to the account owning the response", func(t *testing.T) {
+	t.Run("replayable response follows account priority", func(t *testing.T) {
+		svc := newLegacySchedulerDecisionTestService(newLegacySchedulerDecisionTestAccounts(groupID, true), true, schedulerTestConcurrencyCache{})
+		require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, groupID, responseID, 38102, time.Hour))
+		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
+			ctx, &groupID, responseID, "legacy-prev-session", "gpt-5.1", nil,
+			OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+		)
+		require.NoError(t, err)
+		defer releaseLegacySchedulerDecisionSelection(selection)
+		require.Equal(t, int64(38101), selection.Account.ID)
+		require.False(t, decision.StickyPreviousHit)
+	})
+
+	t.Run("non-replayable response routes to its owner", func(t *testing.T) {
 		svc := newLegacySchedulerDecisionTestService(newLegacySchedulerDecisionTestAccounts(groupID, true), true, schedulerTestConcurrencyCache{})
 		require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, groupID, responseID, 38102, time.Hour))
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "legacy-prev-session", "gpt-5.1", nil,
-			OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, selection)
@@ -233,7 +251,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", map[int64]struct{}{38102: {}},
-			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, selection)
@@ -251,7 +269,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
-			OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, selection)
@@ -279,7 +297,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, _, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
-			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.ErrorIs(t, err, ErrNoAvailableAccounts)
 		require.Contains(t, err.Error(), "channel pricing restriction")
@@ -304,7 +322,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
-			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, selection)
@@ -335,7 +353,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
-			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, selection)
@@ -367,7 +385,7 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 
 		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
-			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
 		)
 		require.NoError(t, err, "quarantine must fail open instead of returning no available accounts")
 		require.NotNil(t, selection)

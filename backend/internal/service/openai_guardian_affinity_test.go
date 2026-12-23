@@ -122,7 +122,7 @@ func TestOpenAIGatewayService_GuardianParentAffinitySelectsParentAccountAcrossSc
 			accounts := []Account{
 				{
 					ID: 39001, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-					Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10,
+					Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
 					GroupIDs: []int64{groupID}, Credentials: map[string]any{"plan_type": "team"},
 				},
 				{
@@ -151,10 +151,26 @@ func TestOpenAIGatewayService_GuardianParentAffinitySelectsParentAccountAcrossSc
 			require.NotNil(t, selection)
 			require.Equal(t, int64(39001), selection.Account.ID)
 			require.Equal(t, openAIAccountScheduleLayerGuardianParent, decision.Layer)
+			require.Equal(t, int64(39001), cache.sessionBindings["openai:"+parentHash])
 			require.Zero(t, cache.deletedSessions["openai:"+parentHash])
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
+
+			accounts[0].Priority = 10
+			selection, decision, err = svc.SelectAccountWithScheduler(
+				ctx, &groupID, "", "guardian-child-session", codexAutoReviewModel,
+				nil, OpenAIUpstreamTransportAny, false,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			if selection.ReleaseFunc != nil {
+				defer selection.ReleaseFunc()
+			}
+			require.Equal(t, int64(39002), selection.Account.ID)
+			require.NotEqual(t, openAIAccountScheduleLayerGuardianParent, decision.Layer)
+			require.Equal(t, int64(39001), cache.sessionBindings["openai:"+parentHash])
+			require.Zero(t, cache.deletedSessions["openai:"+parentHash])
 		})
 	}
 }

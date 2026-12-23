@@ -284,8 +284,9 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
+		bindingKey := selection.SessionHashForBinding(sessionKey)
 		if selection.ProfitGateActive() || !selection.Acquired {
-			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, apiKey.GroupID, sessionKey, account.ID)
+			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, apiKey.GroupID, bindingKey, account.ID)
 			if err != nil {
 				reqLog.Warn("gemini.interactions.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			} else {
@@ -364,17 +365,22 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 			}
 		})
 		stickyGuard.MarkServed()
-		if sessionKey != "" && (stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) || skippedIncompatible) {
+		if bindingKey != "" && (stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) || skippedIncompatible) {
 			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 			replaceable := stickyGuard.ReplaceableAccountIDs(apiKey.GroupID, account.ID, nil)
 			if sessionBoundAccountID > 0 && skippedIncompatible && sessionBoundAccountID != account.ID {
 				replaceable = append(replaceable, sessionBoundAccountID)
 			}
-			_ = h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, sessionKey, account.ID, replaceable)
+			_ = h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, bindingKey, account.ID, replaceable)
 			cancelBind()
 		}
 		if interactionID != "" {
+			// A new interaction belongs to the serving account. A repeated ID must
+			// respect the original session's binding policy.
 			nextKey := geminiInteractionStickyKey(apiKey.ID, interactionID)
+			if nextKey == sessionKey {
+				nextKey = bindingKey
+			}
 			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 			_ = h.gatewayService.BindStickySession(bindCtx, apiKey.GroupID, nextKey, account.ID)
 			cancelBind()
