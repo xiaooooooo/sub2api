@@ -111,7 +111,24 @@ func TestSortAccountsByPriorityAndLastUsed_MixedPriorityAndTime(t *testing.T) {
 	require.Equal(t, int64(4), accounts[3].ID, "优先级2 + 有时间")
 }
 
-// --- filterByMinPriority ---
+// Attach the test loads after selecting the first tier, as the gateway does.
+func filterByMinPriority(loaded []accountWithLoad) []accountWithLoad {
+	accounts := make([]Account, len(loaded))
+	byID := make(map[int64]accountWithLoad, len(loaded))
+	for i, item := range loaded {
+		accounts[i] = *item.account
+		byID[item.account.ID] = item
+	}
+	tiers := accountPriorityTiers(accounts)
+	if len(tiers) == 0 {
+		return nil
+	}
+	result := make([]accountWithLoad, len(tiers[0]))
+	for i, account := range tiers[0] {
+		result[i] = byID[account.ID]
+	}
+	return result
+}
 
 func TestFilterByMinPriority_Empty(t *testing.T) {
 	result := filterByMinPriority(nil)
