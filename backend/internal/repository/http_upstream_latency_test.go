@@ -19,7 +19,8 @@ func BenchmarkClientCacheChurn(b *testing.B) {
 	cfg := &config.Config{}
 	cfg.Gateway.MaxUpstreamClients = 1000
 	cfg.Gateway.ConnectionPoolIsolation = config.ConnectionPoolIsolationAccount
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(b, ok)
 	for id := int64(1); id <= 1000; id++ {
 		if _, err := svc.getOrCreateClient("", id, 2); err != nil {
 			b.Fatal(err)
@@ -37,7 +38,8 @@ func TestClientCacheChurnKeepsActiveAndRecentlyUsed(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Gateway.MaxUpstreamClients = 3
 	cfg.Gateway.ConnectionPoolIsolation = config.ConnectionPoolIsolationAccount
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(t, ok)
 	active, err := svc.acquireClient("", 1, 2)
 	require.NoError(t, err)
 	hot := mustGetOrCreateClient(t, svc, "", 2, 2)
@@ -141,7 +143,8 @@ func TestGzipOneProbePerAccountAndOrigin(t *testing.T) {
 func TestClientCacheEqualTimestampsEvictOldestIdle(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Gateway.MaxUpstreamClients = 3
-	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	require.True(t, ok)
 	var retired []*http.Client
 	stamp := time.Now().Add(-time.Minute).UnixNano()
 	svc.mu.Lock()

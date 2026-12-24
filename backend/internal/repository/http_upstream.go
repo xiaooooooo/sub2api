@@ -167,7 +167,7 @@ type openAIHTTP2FallbackState struct {
 // 8. 账号并发数与连接池上限对应（账号隔离策略下）
 type httpUpstreamService struct {
 	eviction   clientEvictionHeap
-	insertSeq  uint64 // protected by mu
+	insertSeq  uint64                          // protected by mu
 	gzipProbes sync.Map                        // config.PauseTarget -> struct{}, only during capability discovery
 	cfg        *config.Config                  // 全局配置
 	mu         sync.RWMutex                    // 保护 clients map 的读写锁

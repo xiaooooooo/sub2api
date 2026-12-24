@@ -28,7 +28,10 @@ func (h clientEvictionHeap) Swap(i, j int) {
 	h[j].heapIndex = j
 }
 func (h *clientEvictionHeap) Push(x any) {
-	e := x.(*upstreamClientEntry)
+	e, ok := x.(*upstreamClientEntry)
+	if !ok || e == nil {
+		panic("clientEvictionHeap.Push requires a non-nil *upstreamClientEntry")
+	}
 	e.heapIndex = len(*h)
 	*h = append(*h, e)
 }

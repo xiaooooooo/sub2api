@@ -18,8 +18,9 @@ type passiveUsageWriter struct {
 func (w *passiveUsageWriter) exclusive(id int64) func() {
 	// Queue transitions in reservation order, independently for each account.
 	done := make(chan struct{})
-	if previous, busy := w.pending.Swap(id, done); busy {
-		<-previous.(chan struct{})
+	previous, _ := w.pending.Swap(id, done)
+	if wait, ok := previous.(chan struct{}); ok && wait != nil {
+		<-wait
 	}
 	return func() { w.finish(id, done) }
 }

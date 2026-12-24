@@ -1608,12 +1608,9 @@ func (s *RateLimitService) anthropicWindowBlocked(account *Account) bool {
 	if s == nil || account == nil || account.Platform != PlatformAnthropic {
 		return false
 	}
-	value, ok := s.anthropicWindowBlocks.Load(account.ID)
-	if !ok {
-		return false
-	}
-	block := value.(*anthropicWindowBlock)
-	return block.pending > 0 || block.failedUntil.After(time.Now())
+	value, _ := s.anthropicWindowBlocks.Load(account.ID)
+	block, _ := value.(*anthropicWindowBlock)
+	return block != nil && (block.pending > 0 || block.failedUntil.After(time.Now()))
 }
 
 func (s *RateLimitService) beginAnthropicWindowWrite(id int64) {
@@ -1622,7 +1619,10 @@ func (s *RateLimitService) beginAnthropicWindowWrite(id int64) {
 		if !loaded {
 			return
 		}
-		next := *current.(*anthropicWindowBlock)
+		var next anthropicWindowBlock
+		if block, ok := current.(*anthropicWindowBlock); ok && block != nil {
+			next = *block
+		}
 		next.pending++
 		if s.anthropicWindowBlocks.CompareAndSwap(id, current, &next) {
 			return
@@ -1633,7 +1633,11 @@ func (s *RateLimitService) beginAnthropicWindowWrite(id int64) {
 func (s *RateLimitService) finishAnthropicWindowWrite(id int64, until time.Time, err error) {
 	for {
 		current, _ := s.anthropicWindowBlocks.Load(id) // Pending entries cannot be cleared.
-		next := *current.(*anthropicWindowBlock)
+		block, _ := current.(*anthropicWindowBlock)
+		if block == nil || block.pending == 0 {
+			return
+		}
+		next := *block
 		next.pending--
 		if !until.Before(next.failedUntil) {
 			// A successful write covers any earlier failed deadline.

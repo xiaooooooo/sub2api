@@ -234,7 +234,10 @@ func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning 
 	defer func() { _ = body.Close() }()
 
 	var buf bytes.Buffer
-	zw := upstreamGzipWriters.Get().(*gzip.Writer)
+	zw, ok := upstreamGzipWriters.Get().(*gzip.Writer)
+	if !ok || zw == nil {
+		return req
+	}
 	zw.Reset(&buf)
 	defer func() {
 		zw.Reset(io.Discard)
