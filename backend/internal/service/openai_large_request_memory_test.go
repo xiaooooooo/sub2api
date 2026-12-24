@@ -2,9 +2,16 @@ package service
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -72,6 +79,42 @@ func TestStoreFalseRawReplayMatchesDecodedBehavior(t *testing.T) {
 		require.Equal(t, wantChanged, changed)
 		require.JSONEq(t, string(want), string(got))
 	}
+}
+
+func TestForwardStoreFalseInputOffset(t *testing.T) {
+	t.Run("original input", func(t *testing.T) { checkStoreFalseInputOffset(t, "") })
+	t.Run("removed preceding field", func(t *testing.T) { checkStoreFalseInputOffset(t, `"parallel_tool_calls":true,`) })
+}
+
+func checkStoreFalseInputOffset(t *testing.T, precedingField string) {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	MarkOpenAIRequestBodyJSONValidated(c)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","usage":{"input_tokens":1,"output_tokens":1}}`)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test"}}
+	output := strings.Repeat("tool result ", 100000)
+	body := []byte(`  {"model":"gpt-6.3-astra",` + precedingField + `"store":false,
+		"input":[{"type":"reasoning","id":"rs_old","encrypted_content":"opaque"},
+		{"type":"function_call_output","call_id":"call_x","output":"` + output + `"}],
+		"prompt_cache_key":"session-a","opaque":9007199254740993}`)
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(upstream.lastBody))
+	got := parseRawJSONView(upstream.lastBody)
+	require.False(t, got.Get("parallel_tool_calls").Exists())
+	require.False(t, got.Get("input.0.id").Exists())
+	require.Equal(t, "opaque", got.Get("input.0.encrypted_content").String())
+	require.Equal(t, "[]", got.Get("input.0.summary").Raw)
+	require.Equal(t, "call_x", got.Get("input.1.call_id").String())
+	require.True(t, got.Get("input.1.output").String() == output)
+	require.Equal(t, "session-a", got.Get("prompt_cache_key").String())
+	require.Equal(t, "9007199254740993", got.Get("opaque").Raw)
 }
 
 func TestLegacyIngressNativeFastPathKeepsValidation(t *testing.T) {

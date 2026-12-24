@@ -981,7 +981,7 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulable()
+	return !s.rateLimitService.anthropicWindowBlocked(account) && account.IsSchedulable()
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
@@ -1377,7 +1377,7 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 	if s == nil || s.rateLimitService == nil || account == nil {
 		return false
 	}
-	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
+	return s.rateLimitService.anthropicWindowBlocked(account) || s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
 func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {

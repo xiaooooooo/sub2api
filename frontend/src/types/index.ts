@@ -2362,6 +2362,10 @@ export interface AccountUsageSummary {
   avg_daily_requests: number
   avg_daily_tokens: number
   avg_duration_ms: number
+  ttft_samples?: number
+  ttft_p50_ms?: number | null
+  ttft_p95_ms?: number | null
+  ttft_p99_ms?: number | null
   total_upstream_errors?: number | null // Absent when ops monitoring is disabled
   today_upstream_errors?: number | null
   today: {

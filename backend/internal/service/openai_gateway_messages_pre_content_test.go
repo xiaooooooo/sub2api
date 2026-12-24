@@ -59,11 +59,12 @@ func TestForwardAsAnthropic_PreContentFailedFailsOver(t *testing.T) {
 	require.False(t, c.Writer.Written())
 }
 
-func TestForwardAsAnthropic_PreContentMissingTerminalFailsOver(t *testing.T) {
+func TestForwardAsAnthropic_AcceptedMissingTerminalStopsReplay(t *testing.T) {
 	rec, c, err := forwardPreContent(t, rawChatCompletionsTestConfig(), nil, io.NopCloser(strings.NewReader(preContentCreatedFrame)))
 
 	var failoverErr *UpstreamFailoverError
-	require.True(t, errors.As(err, &failoverErr), "EOF without a terminal event before content must fail over: %T: %v", err, err)
+	require.NotErrorAs(t, err, &failoverErr)
+	require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated)
 	require.Empty(t, rec.Body.String())
 	require.False(t, c.Writer.Written())
 }

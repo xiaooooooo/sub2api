@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	upstreamGzipMinBodyBytes = 16 << 10
+	upstreamGzipMinBodyBytes = 4 << 10
 	upstreamGzipMaxBodyBytes = 64 << 20
 	upstreamGzipConcurrency  = 4
 )
@@ -24,6 +25,11 @@ const (
 // upstreamGzipSlots bounds temporary copies and encoder work. If all slots are
 // busy the request is forwarded uncompressed instead of adding latency.
 var upstreamGzipSlots = make(chan struct{}, upstreamGzipConcurrency)
+
+var upstreamGzipWriters = sync.Pool{New: func() any {
+	writer, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return writer
+}}
 
 // upstreamRequestGzipTransport compresses eligible JSON request bodies right
 // before they are written to the wire. Compressing at the transport boundary
@@ -36,6 +42,21 @@ type upstreamRequestGzipTransport struct {
 
 func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	tuning := t.upstream.cfg.Tuning()
+	// While an unknown endpoint is being tried, concurrent requests pass
+	// through uncompressed. Never queue clients behind a slow first response.
+	if tuning.GzipMode == "auto" && req.ContentLength >= upstreamGzipMinBodyBytes && req.GetBody != nil {
+		target := gzipTarget(req, t.accountID)
+		pauses := t.upstream.cfg.GatewayPauses
+		if pauses.Active(target) {
+			return t.base.RoundTrip(req)
+		}
+		if !pauses.GzipAccepted(target) {
+			if _, busy := t.upstream.gzipProbes.LoadOrStore(target, struct{}{}); busy {
+				return t.base.RoundTrip(req)
+			}
+			defer t.upstream.gzipProbes.Delete(target)
+		}
+	}
 	out := t.upstream.gzipRequestWithSettings(req, tuning, t.accountID)
 	resp, err := t.base.RoundTrip(out)
 	if err != nil || out == req || req.Context().Err() != nil {
@@ -43,7 +64,9 @@ func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Respo
 	}
 	rejected := upstreamRejectedGzip(resp)
 	if !rejected {
-		t.upstream.cfg.GatewayPauses.Observe(gzipTarget(req, t.accountID), "not_rejected")
+		if resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			t.upstream.cfg.GatewayPauses.Observe(gzipTarget(req, t.accountID), "not_rejected")
+		}
 		return resp, nil
 	}
 	if tuning.GzipMode != "auto" {
@@ -211,10 +234,12 @@ func (s *httpUpstreamService) gzipRequestWithSettings(req *http.Request, tuning 
 	defer func() { _ = body.Close() }()
 
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return req
-	}
+	zw := upstreamGzipWriters.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	defer func() {
+		zw.Reset(io.Discard)
+		upstreamGzipWriters.Put(zw)
+	}()
 	// Compress from the replay reader without a second full-size raw copy.
 	// The extra byte detects stale lengths without reading an unbounded body.
 	n, err := io.Copy(zw, io.LimitReader(body, req.ContentLength+1))
@@ -281,6 +306,9 @@ func upstreamGzipHostAllowed(host string, patterns []string) bool {
 func compressibleUpstreamJSON(headers http.Header) bool {
 	var isJSON bool
 	for name, values := range headers {
+		if strings.HasPrefix(strings.ToLower(name), "x-amz-") {
+			return false
+		}
 		switch strings.ToLower(name) {
 		case "content-type":
 			if len(values) != 1 || isJSON {
@@ -301,7 +329,7 @@ func compressibleUpstreamJSON(headers http.Header) bool {
 			return false // preserve the bytes used for an integrity check or signature
 		case "authorization":
 			for _, value := range values {
-				if strings.HasPrefix(value, "AWS4-") {
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "AWS4-") {
 					return false
 				}
 			}

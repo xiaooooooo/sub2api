@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -83,7 +84,7 @@ func (e *openAIStreamEvents) observe(kind, data string) {
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
 		markFirstEvent(&e.tool)
 	case "response.content_part.added", "response.content_part.done":
-		if e.text.IsZero() && gjson.Get(data, "part.type").String() == "output_text" && gjson.Get(data, "part.text").String() != "" {
+		if e.text.IsZero() && gjson.Get(data, "part.type").String() == "output_text" && strings.TrimSpace(gjson.Get(data, "part.text").String()) != "" {
 			e.text = time.Now()
 		}
 	case "response.output_text.delta", "response.output_text.done":
@@ -108,7 +109,7 @@ func (e *openAIStreamEvents) observeItem(item gjson.Result) {
 	case "message":
 		if e.text.IsZero() {
 			for _, part := range item.Get("content").Array() {
-				if part.Get("type").String() == "output_text" && part.Get("text").String() != "" {
+				if part.Get("type").String() == "output_text" && strings.TrimSpace(part.Get("text").String()) != "" {
 					e.text = time.Now()
 					break
 				}

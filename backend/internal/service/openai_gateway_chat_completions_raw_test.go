@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +21,20 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestRawChatTruncatedBeforeOutputStopsReplay(t *testing.T) {
+	for _, cause := range []error{io.ErrUnexpectedEOF, syscall.ECONNRESET} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			c, rec, _, svc := newOpenAIResetRetryForward(t, &openAIResetRetryUpstream{}, nil)
+			resp := openAIResetRetryStreamResponse("rid", &openAIStreamReadThenErrorCloser{reader: strings.NewReader(""), err: cause})
+			_, err := svc.streamRawChatCompletions(c, resp, rawChatCompletionsTestAccount(), "m", "m", "m", nil, nil, time.Now(), 100)
+			var failover *UpstreamFailoverError
+			require.NotErrorAs(t, err, &failover)
+			require.ErrorIs(t, err, cause)
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
 
 func TestBuildOpenAIChatCompletionsURL(t *testing.T) {
 	t.Parallel()

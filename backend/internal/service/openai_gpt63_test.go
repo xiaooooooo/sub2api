@@ -23,6 +23,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGPT63SinglePassMatchesSeparateValidationAndSampling(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, fixture := range []string{
+		`{"reasoning":{},"reasoning":{"effort":"none"},"input":"hello"}`,
+		`{"reasoning":{"effort":null},"reasoning":{"effort":"minimal"}}`,
+		`{"model":"gpt-6.3-astra-minimal","input":"hello"}`,
+		`{"include":["message.output_text.logpr\u006fbs"]}`,
+		`{"reasoning_ef\u0066ort":"minimal"}`,
+		`{"input":[}`,
+		`  {"input":"keep","incl\u0075de":["reasoning.encrypted_content","message.output_text.logprobs"],"opaque":9007199254740993}`,
+		`{"reasoning":{},"reasoning":{"effort":"none"},"temperature":1}`,
+		`{"reasoning":{"effort":null},"reasoning":{"effort":"minimal"},"top_p":1}`,
+		`{"output_config":{"eff\u006frt":"minimal"},"reasoning_effort":"none"}`,
+		`{"reasoning_effort":"high","reasoning_effort":"minimal","include":null,"include":["message.output_text.logprobs"]}`,
+		`{"model":"gpt-6.3-astra-minimal","temperature":1}`,
+		`{"input":"hello","top_p":1,"include":["message.output_text.logprobs","reasoning.encrypted_content"]}`,
+	} {
+		body := []byte(fixture)
+		want := body
+		wantErr := validateGPT61RawEffort(body, model)
+		if wantErr == nil {
+			want, _, wantErr = normalizeGPT6ResponsesSampling(body, model)
+		}
+		got, err := normalizeGPT63ResponsesRequest(body, model)
+		if wantErr != nil {
+			require.EqualError(t, err, wantErr.Error(), fixture)
+		} else {
+			require.NoError(t, err, fixture)
+		}
+		require.Equal(t, string(want), string(got), fixture)
+	}
+}
+
 func TestGPT63PublicPersistentReasoning(t *testing.T) {
 	const model = "gpt-6.3-astra"
 	body := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"clock"}],"reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"}}}}`)

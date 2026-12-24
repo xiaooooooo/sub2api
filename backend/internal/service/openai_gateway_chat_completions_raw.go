@@ -397,11 +397,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && chatDataHasOutput(payload) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -509,12 +508,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
 			zap.Bool("client_output_started", clientOutputStarted),
 		)
-		if !clientOutputStarted {
-			// 响应头尚未提交：可以透明换号重试，客户端不会看到半截流。
+		// Preserve configured idle fallback and clean empty responses. A
+		// transport reset or a partial SSE event must never take this path.
+		emptyResponse := !terminal.sawDataLine && (scanErr == nil || errors.Is(scanErr, errAnthropicNativeStreamIdle))
+		if !clientOutputStarted && emptyResponse {
 			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
 		}
-		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
-		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
+		// A read failure or a partial upstream stream may already be billable.
 		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 	}
@@ -553,6 +553,21 @@ func ensureOpenAIChatStreamUsage(body []byte) ([]byte, error) {
 		return body, err
 	}
 	return updated, nil
+}
+
+func chatDataHasOutput(payload string) bool {
+	for _, choice := range gjson.Get(payload, "choices").Array() {
+		d := choice.Get("delta")
+		if hasOutputString(d, "content", "reasoning_content", "reasoning", "refusal", "audio.transcript", "function_call.name", "function_call.arguments") || openAIStreamAudioHasContent(d.Get("audio.data").String()) {
+			return true
+		}
+		for _, call := range d.Get("tool_calls").Array() {
+			if hasOutputString(call, "function.name", "function.arguments") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {

@@ -530,7 +530,7 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 						finished = true
 						failed = true
 					}
-					if firstTokenMs == nil {
+					if firstTokenMs == nil && geminiInteractionHasOutput(rawBytes) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}

@@ -82,9 +82,35 @@ const mountModal = async () => {
   return wrapper
 }
 
-describe('AccountStatsModal upstream errors', () => {
+describe('AccountStatsModal', () => {
   beforeEach(() => {
     getStats.mockReset()
+  })
+
+  it('shows streaming TTFT samples and percentiles for the current account', async () => {
+    const stats = makeStats(true)
+    Object.assign(stats.summary, { ttft_samples: 7, ttft_p50_ms: 245, ttft_p95_ms: 1300, ttft_p99_ms: 2840 })
+    getStats.mockResolvedValue(stats)
+    const wrapper = await mountModal()
+    expect(getStats).toHaveBeenCalledWith(1, 30)
+    const text = wrapper.text().replace(/\s/g, '')
+    expect(text).toContain('ttftSamples7')
+    expect(text).toContain('ttftScope')
+    expect(text).toContain('P50245ms')
+    expect(text).toContain('P951.30s')
+    expect(text).toContain('P992.84s')
+  })
+
+  it('distinguishes zero samples from an older backend without TTFT data', async () => {
+    const stats = makeStats(false)
+    stats.summary.ttft_samples = 0
+    stats.summary.ttft_p95_ms = null
+    getStats.mockResolvedValueOnce(stats).mockResolvedValueOnce(makeStats(false))
+    const empty = await mountModal()
+    expect(empty.text().replace(/\s/g, '')).toContain('P95\u2014')
+    const legacy = await mountModal()
+    expect(legacy.text()).not.toContain('P95')
+    expect(legacy.text()).not.toContain('ttftScope')
   })
 
   it('adds an upstream error trend line and summary rows when reported', async () => {

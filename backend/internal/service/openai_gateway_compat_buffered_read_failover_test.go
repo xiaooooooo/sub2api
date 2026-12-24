@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 )
 
 type openAICompatBufferedReadErrorCloser struct {
@@ -22,7 +21,7 @@ type openAICompatBufferedReadErrorCloser struct {
 func (r *openAICompatBufferedReadErrorCloser) Read([]byte) (int, error) { return 0, r.err }
 func (r *openAICompatBufferedReadErrorCloser) Close() error             { return nil }
 
-func TestChatCompletionsBufferedResponsesReadErrorReturnsFailover(t *testing.T) {
+func TestChatCompletionsBufferedResponsesReadErrorStopsReplay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	readErrors := []struct {
@@ -53,10 +52,14 @@ func TestChatCompletionsBufferedResponsesReadErrorReturnsFailover(t *testing.T) 
 			require.Error(t, err)
 			require.Nil(t, result)
 			var failoverErr *UpstreamFailoverError
-			require.ErrorAs(t, err, &failoverErr)
-			require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-			require.Equal(t, "upstream-rid", failoverErr.ResponseHeaders.Get("x-request-id"))
-			require.Equal(t, readError.expectedCode, gjson.GetBytes(failoverErr.ResponseBody, "error.code").String())
+			require.NotErrorAs(t, err, &failoverErr)
+			require.ErrorIs(t, err, readError.err)
+			code, _, ok := OpenAIUpstreamStreamReadErrorDetails(err)
+			require.True(t, ok)
+			require.Equal(t, readError.expectedCode, code)
+			events := openAICompatOpsEvents(t, c)
+			require.Len(t, events, 1)
+			require.Equal(t, "upstream-rid", events[0].UpstreamRequestID)
 			require.Empty(t, rec.Body.String())
 			require.False(t, c.Writer.Written())
 		})

@@ -2673,6 +2673,24 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	return nil
 }
 
+func (r *accountRepository) ClearAnthropicWindowIfObserved(ctx context.Context, id int64, limitedAt *time.Time, resetAt time.Time) (bool, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearAnthropicWindowIfObserved(ctx, id, limitedAt, resetAt)
+	}
+	update := r.client.Account.Update().Where(dbaccount.IDEQ(id), dbaccount.PlatformEQ(service.PlatformAnthropic), dbaccount.RateLimitResetAtEQ(resetAt))
+	if limitedAt == nil {
+		update.Where(dbaccount.RateLimitedAtIsNil())
+	} else {
+		update.Where(dbaccount.RateLimitedAtEQ(*limitedAt))
+	}
+	updated, err := update.ClearRateLimitedAt().ClearRateLimitResetAt().ClearOverloadUntil().Save(ctx)
+	if err != nil || updated == 0 {
+		return false, err
+	}
+	r.notifyAccountRateLimitCleared(ctx, id)
+	return true, nil
+}
+
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearRateLimit(ctx, id)
@@ -2686,11 +2704,15 @@ func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error 
 	if err != nil {
 		return err
 	}
+	r.notifyAccountRateLimitCleared(ctx, id)
+	return nil
+}
+
+func (r *accountRepository) notifyAccountRateLimitCleared(ctx context.Context, id int64) {
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear rate limit failed: account=%d err=%v", id, err)
 	}
 	r.syncSchedulerAccountSnapshot(ctx, id)
-	return nil
 }
 
 func (r *accountRepository) ClearAntigravityQuotaScopes(ctx context.Context, id int64) error {

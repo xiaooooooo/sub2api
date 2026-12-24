@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -364,14 +365,24 @@ func TestForwardSystemOneAppliesExistingAccountStatePolicy(t *testing.T) {
 	}
 }
 
-func TestForwardSystemOneTransportAndTimeoutFailOver(t *testing.T) {
-	for _, transportErr := range []error{errors.New("network unavailable"), context.DeadlineExceeded} {
+func TestForwardSystemOneTransportFailoverDependsOnDelivery(t *testing.T) {
+	for _, transportErr := range []error{
+		errors.New("network unavailable"),
+		&net.OpError{Op: "dial", Err: context.DeadlineExceeded},
+		context.DeadlineExceeded,
+	} {
 		upstream := &systemOneHTTPUpstream{do: func(*http.Request) (*http.Response, error) { return nil, transportErr }}
 		svc := newSystemOneTestService(upstream)
 		account := &Account{ID: 9, Name: "jev", Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "http://typesafe.test", "api_key": "ts-secret"}}
 		_, err := svc.ForwardSystemOne(context.Background(), newSystemOneTestContext(), account, []byte(`{}`), "jev-latest")
 		var failoverErr *UpstreamFailoverError
+		if transportErr == context.DeadlineExceeded {
+			require.ErrorIs(t, err, transportErr)
+			require.NotErrorAs(t, err, &failoverErr)
+			continue
+		}
 		require.ErrorAs(t, err, &failoverErr)
+		require.True(t, failoverErr.ShouldRetryNextAccount())
 	}
 }
 

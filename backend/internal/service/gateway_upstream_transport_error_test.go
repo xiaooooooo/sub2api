@@ -39,7 +39,7 @@ func newTransportErrorTestGin(t *testing.T) *gin.Context {
 }
 
 // TestHandleUpstreamTransportError_TransientFailsOverWithoutEviction pins the
-// contract for transient transport blips (EOF / connection reset): the request
+// contract for a timeout while establishing the connection: the request
 // fails over to another account, the current account stays schedulable, and
 // nothing is written to the response (the handler owns it).
 func TestHandleUpstreamTransportError_TransientFailsOverWithoutEviction(t *testing.T) {
@@ -49,7 +49,7 @@ func TestHandleUpstreamTransportError_TransientFailsOverWithoutEviction(t *testi
 	account := &Account{ID: 149, Name: "acc", Platform: PlatformAnthropic}
 
 	err := s.handleUpstreamTransportError(context.Background(), c, account,
-		errors.New(`Post "http://upstream/v1/messages?beta=true": EOF`), OpsUpstreamErrorEvent{})
+		errors.New("dial tcp 192.0.2.1:443: i/o timeout"), OpsUpstreamErrorEvent{})
 
 	var failoverErr *UpstreamFailoverError
 	if !errors.As(err, &failoverErr) {
@@ -183,10 +183,7 @@ func TestHandleUpstreamTransportError_ClientCanceledNoFailover(t *testing.T) {
 	}
 }
 
-// TestHandleUpstreamTransportError_UpstreamDeadlineStillFailsOver pins that an
-// upstream-side timeout (request context still alive) is treated as a
-// transient fault: fail over, no eviction.
-func TestHandleUpstreamTransportError_UpstreamDeadlineStillFailsOver(t *testing.T) {
+func TestHandleUpstreamTransportError_UpstreamDeadlineStopsReplay(t *testing.T) {
 	repo := &transportTempUnschedRepoStub{}
 	s := &GatewayService{accountRepo: repo}
 	c := newTransportErrorTestGin(t)
@@ -196,10 +193,21 @@ func TestHandleUpstreamTransportError_UpstreamDeadlineStillFailsOver(t *testing.
 		context.DeadlineExceeded, OpsUpstreamErrorEvent{})
 
 	var failoverErr *UpstreamFailoverError
-	if !errors.As(err, &failoverErr) {
-		t.Fatalf("upstream deadline with live request context must fail over, got %T: %v", err, err)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &failoverErr) {
+		t.Fatalf("ambiguous delivery must preserve the upstream deadline without retrying, got %T: %v", err, err)
 	}
 	if repo.calls != 0 {
 		t.Fatalf("SetTempUnschedulable called %d times for upstream deadline, want 0", repo.calls)
+	}
+}
+
+func TestHandleUpstreamTransportError_EOFDoesNotReplay(t *testing.T) {
+	repo := &transportTempUnschedRepoStub{}
+	s := &GatewayService{accountRepo: repo}
+	c := newTransportErrorTestGin(t)
+	account := &Account{ID: 149, Platform: PlatformAnthropic}
+	cause := errors.New(`Post "http://upstream/v1/messages?beta=true": EOF`)
+	if err := s.handleUpstreamTransportError(context.Background(), c, account, cause, OpsUpstreamErrorEvent{}); err != cause || repo.calls != 0 || c.Writer.Written() {
+		t.Fatalf("unexpected EOF handling: error=%v, evictions=%d, written=%t", err, repo.calls, c.Writer.Written())
 	}
 }

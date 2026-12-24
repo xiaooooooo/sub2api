@@ -5,9 +5,11 @@ package handler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -191,4 +193,48 @@ func TestOpenAIGatewayHandlerResponses_FailoverContinuesForConnectedClient(t *te
 	require.Equal(t, []int64{1, 2}, upstream.calls(), "在线客户端应正常切换账号")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+}
+
+// Simulate a provider that has consumed the POST before its connection ends.
+type acceptedResponsesUpstream struct {
+	service.HTTPUpstream
+	accounts []int64
+	failure  error
+}
+
+func (u *acceptedResponsesUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	u.accounts = append(u.accounts, accountID)
+	defer req.Body.Close()
+	if _, err := io.Copy(io.Discard, req.Body); err != nil {
+		return nil, err
+	}
+	if u.failure != nil {
+		return nil, u.failure
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.created","response":{"id":"resp_accepted","status":"in_progress"}}` + "\n\n")),
+	}, nil
+}
+
+func TestResponsesAmbiguousDeliveryStopsAccountSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newHandler func(*testing.T, service.HTTPUpstream) *OpenAIGatewayHandler
+	}{
+		{"native", newOpenAIResponsesFailoverTestHandler},
+		{"passthrough", newOpenAIPassthroughKeepaliveHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, failure := range []error{errors.New("net/http: timeout awaiting response headers"), context.DeadlineExceeded, nil} {
+				upstream := &acceptedResponsesUpstream{failure: failure}
+				h := tc.newHandler(t, upstream)
+				c, rec, _ := newOpenAIPassthroughKeepaliveContext(t)
+				h.Responses(c)
+				require.Equal(t, []int64{1}, upstream.accounts, "failure=%v", failure)
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+			}
+		})
+	}
 }

@@ -592,7 +592,6 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	var firstTokenMs *int
-	firstChunk := true
 	finishReason := ""
 	clientDisconnect := false
 	var finalResponse *apicompat.ResponsesResponse
@@ -728,8 +727,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
-						if firstChunk {
-							firstChunk = false
+						if firstTokenMs == nil && geminiDataHasOutput(rawBytes) {
 							ms := int(time.Since(startTime).Milliseconds())
 							firstTokenMs = &ms
 						}

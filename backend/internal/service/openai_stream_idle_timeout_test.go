@@ -39,7 +39,8 @@ func TestRelayStallsIdleDeadlineTracksLastRead(t *testing.T) {
 	require.GreaterOrEqual(t, elapsed, 1200*time.Millisecond, "do not shorten the configured idle interval")
 	require.Less(t, elapsed, 1800*time.Millisecond, "do not wait for the next full polling interval")
 	var failover *UpstreamFailoverError
-	require.True(t, errors.As(err, &failover), "an idle attempt with no model output should remain failover-safe")
+	require.ErrorAs(t, err, &failover)
+	require.False(t, failover.ShouldRetryNextAccount(), "the upstream already created a response")
 	require.Empty(t, rec.Body.String())
 }
 
@@ -78,7 +79,9 @@ func TestRelayStallsIdleFailoverBoundary(t *testing.T) {
 				require.Contains(t, rec.Body.String(), "stream_timeout")
 			} else {
 				require.ErrorAs(t, err, &failover)
-				require.True(t, failover.SafeToFailoverAfterWrite, "idle failover must share the one-switch first-output budget")
+				require.False(t, failover.ShouldRetryNextAccount())
+				require.False(t, failover.RetryableOnSameAccount)
+				require.False(t, failover.SafeToFailoverAfterWrite)
 				require.Empty(t, rec.Body.String())
 			}
 		})
@@ -94,7 +97,7 @@ func TestRelayStallsIdleFailoverAfterKeepaliveOnly(t *testing.T) {
 	defer func() { _ = pr.Close() }()
 	defer func() { _ = pw.Close() }()
 	go func() {
-		_, _ = io.WriteString(pw, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n")
+		_, _ = io.WriteString(pw, "data: {\"type\":\"ping\"}\n\n")
 	}()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -104,6 +107,7 @@ func TestRelayStallsIdleFailoverAfterKeepaliveOnly(t *testing.T) {
 	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "model", "model")
 	var failover *UpstreamFailoverError
 	require.ErrorAs(t, err, &failover)
+	require.True(t, failover.ShouldRetryNextAccount())
 	require.True(t, failover.SafeToFailoverAfterWrite)
 	body := rec.Body.String()
 	require.NotEmpty(t, body, "keepalive comments should have committed the stream")

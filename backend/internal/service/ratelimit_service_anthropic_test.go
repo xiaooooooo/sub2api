@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// One hour before the fixed 5h reset in these header fixtures.
+var anthropicFixtureNow = time.Unix(1770994800, 0)
+
 func TestCalculateAnthropic429ResetTime_Only5hExceeded(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("anthropic-ratelimit-unified-5h-utilization", "1.02")
@@ -14,7 +17,7 @@ func TestCalculateAnthropic429ResetTime_Only5hExceeded(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "0.32")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1770998400)
 
 	if result.fiveHourReset == nil || !result.fiveHourReset.Equal(time.Unix(1770998400, 0)) {
@@ -29,7 +32,7 @@ func TestCalculateAnthropic429ResetTime_Only7dExceeded(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "1.05")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1771549200)
 
 	// fiveHourReset should still be populated for session window calculation
@@ -45,7 +48,7 @@ func TestCalculateAnthropic429ResetTime_BothExceeded(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "1.02")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1771549200)
 }
 
@@ -53,14 +56,14 @@ func TestCalculateAnthropic429ResetTime_NoPerWindowHeaders(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("anthropic-ratelimit-unified-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	if result != nil {
 		t.Errorf("expected nil result when no per-window headers, got resetAt=%v", result.resetAt)
 	}
 }
 
 func TestCalculateAnthropic429ResetTime_NoHeaders(t *testing.T) {
-	result := calculateAnthropic429ResetTime(http.Header{})
+	result := calculateAnthropic429ResetTime(http.Header{}, anthropicFixtureNow)
 	if result != nil {
 		t.Errorf("expected nil result for empty headers, got resetAt=%v", result.resetAt)
 	}
@@ -73,7 +76,7 @@ func TestCalculateAnthropic429ResetTime_SurpassedThreshold(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-surpassed-threshold", "false")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1770998400)
 }
 
@@ -84,7 +87,7 @@ func TestCalculateAnthropic429ResetTime_UtilizationExactlyOne(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "0.5")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1770998400)
 }
 
@@ -95,7 +98,7 @@ func TestCalculateAnthropic429ResetTime_NeitherExceeded_UsesShorter(t *testing.T
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "0.80")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200") // later
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1770998400)
 }
 
@@ -104,7 +107,7 @@ func TestCalculateAnthropic429ResetTime_Only5hResetHeader(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-5h-utilization", "1.05")
 	headers.Set("anthropic-ratelimit-unified-5h-reset", "1770998400")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1770998400)
 }
 
@@ -113,7 +116,7 @@ func TestCalculateAnthropic429ResetTime_Only7dResetHeader(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-7d-utilization", "1.03")
 	headers.Set("anthropic-ratelimit-unified-7d-reset", "1771549200")
 
-	result := calculateAnthropic429ResetTime(headers)
+	result := calculateAnthropic429ResetTime(headers, anthropicFixtureNow)
 	assertAnthropicResult(t, result, 1771549200)
 
 	if result.fiveHourReset != nil {

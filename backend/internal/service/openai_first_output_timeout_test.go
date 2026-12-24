@@ -81,7 +81,8 @@ func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T)
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
 	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.False(t, failoverErr.ShouldRetryNextAccount(), "missing trace data cannot prove the POST was never sent")
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Less(t, time.Since(started), 1300*time.Millisecond)
 	require.Empty(t, rec.Body.String())
 	select {
@@ -113,34 +114,35 @@ func TestOpenAINativeFirstOutputTimeoutDisabledPreservesSynchronousStream(t *tes
 	require.Contains(t, rec.Body.String(), "response.completed")
 }
 
-func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing.T) {
+func TestOpenAINativeFirstOutputTimeoutAfterAcceptanceStopsReplayAndCleansReader(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 1,
 		MaxLineSize:                     defaultMaxLineSize,
 	}}}
 	pr, pw := io.Pipe()
+	body := &firstOutputCloseTrackingBody{ReadCloser: pr, closed: make(chan struct{})}
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_slow\"}}\n\n"))
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_slow\"}}\n\n"))
-		time.Sleep(200 * time.Millisecond)
+		<-body.closed
 	}()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	body := &firstOutputCloseTrackingBody{ReadCloser: pr, closed: make(chan struct{})}
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}
 
-	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now().Add(-2*time.Second), "model", "model")
+	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
 
 	require.Error(t, err)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
 	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.False(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Empty(t, rec.Body.String())
 	select {
 	case <-body.closed:
@@ -492,7 +494,8 @@ func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line stri
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
 	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.False(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	require.NotContains(t, rec.Body.String(), "data:", "attempt JSON must remain private before the SSE boundary")
 	require.NotContains(t, rec.Body.String(), `"type"`, "attempt JSON must remain private before the SSE boundary")
 	for _, outputLine := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n") {
@@ -554,7 +557,7 @@ func TestOpenAINativeFirstOutputEOFDispatchesTerminalEventWithoutBlankLine(t *te
 	require.Equal(t, "17", rec.Result().Header.Get("X-Ratelimit-Remaining-Requests"))
 }
 
-func TestOpenAINativeFirstOutputStageOverflowFailsOverWithoutAttemptBytes(t *testing.T) {
+func TestOpenAINativeFirstOutputStageOverflowAfterAcceptanceStopsReplay(t *testing.T) {
 	cfg := &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 30,
 		MaxLineSize:                     2 * 1024 * 1024,
@@ -584,14 +587,15 @@ func TestOpenAINativeFirstOutputStageOverflowFailsOverWithoutAttemptBytes(t *tes
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.False(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Contains(t, string(failoverErr.ResponseBody), "staging limit exceeded")
 	require.Empty(t, rec.Body.String())
 	require.Empty(t, rec.Header().Values("X-Request-Id"))
 	require.Empty(t, rec.Header().Values("X-Ratelimit-Remaining-Requests"))
 }
 
-func TestOpenAINativeFirstOutputEventLimitFailsOverWithoutAttemptBytes(t *testing.T) {
+func TestOpenAINativeFirstOutputEventLimitAfterDeltaStopsReplay(t *testing.T) {
 	for _, explicitLimit := range []int64{0, 1024} {
 		t.Run(fmt.Sprintf("event_limit_%d", explicitLimit), func(t *testing.T) {
 			cfg := &config.Config{Gateway: config.GatewayConfig{
@@ -621,7 +625,8 @@ func TestOpenAINativeFirstOutputEventLimitFailsOverWithoutAttemptBytes(t *testin
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-			require.True(t, failoverErr.SafeToFailoverAfterWrite)
+			require.False(t, failoverErr.ShouldRetryNextAccount())
+			require.False(t, failoverErr.SafeToFailoverAfterWrite)
 			require.Contains(t, string(failoverErr.ResponseBody), "event exceeds first-output transport limit")
 			require.Empty(t, rec.Body.String())
 			require.Empty(t, rec.Header().Values("X-Request-Id"))
@@ -655,7 +660,8 @@ func TestOpenAINativeFirstOutputScannerRejectsOversizedLineWithoutLeak(t *testin
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.False(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Contains(t, string(failoverErr.ResponseBody), "line exceeds guarded first-output limit")
 	require.Empty(t, rec.Body.String())
 	require.Empty(t, rec.Header().Values("X-Request-Id"))
@@ -720,7 +726,8 @@ func TestOpenAINativeFirstOutputTimeoutDisabledKeepsPreamblePrivateAcrossKeepali
 	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
 
 	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
+	require.NotErrorAs(t, err, &failoverErr)
+	require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated)
 	require.Contains(t, rec.Body.String(), ":\n\n")
 	require.NotContains(t, rec.Body.String(), "response.created")
 	require.NotContains(t, rec.Body.String(), "response.in_progress")
@@ -745,7 +752,7 @@ func TestOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepalive
 	go func() {
 		defer close(firstWriterDone)
 		defer func() { _ = firstWriter.Close() }()
-		_, _ = firstWriter.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_first\"}}\n\n"))
+		_, _ = firstWriter.Write([]byte("data: {\"type\":\"response.metadata\",\"response\":{\"id\":\"resp_first\"}}\n\n"))
 		select {
 		case <-trackedFirstBody.closed:
 		case <-time.After(4 * time.Second):
@@ -764,6 +771,8 @@ func TestOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepalive
 	_, firstErr := svc.handleStreamingResponse(c.Request.Context(), firstResp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, firstErr, &failoverErr)
+	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.True(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Contains(t, rec.Body.String(), ":\n\n", "first attempt should have committed only a stable keepalive")
 	require.NotContains(t, rec.Body.String(), "resp_first")
 

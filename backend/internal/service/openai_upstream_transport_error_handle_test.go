@@ -250,8 +250,7 @@ func TestHandleOpenAIUpstreamTransportError_PersistentEvictsAndFailsOver(t *test
 	require.Equal(t, "wldsg82-ipv6-10060", events[0].ProxyName)
 }
 
-// A transient blip should fail over but must NOT evict the account.
-func TestHandleOpenAIUpstreamTransportError_TransientFailsOverWithoutEviction(t *testing.T) {
+func TestHandleOpenAIUpstreamTransportError_HeaderTimeoutStopsReplayWithoutEviction(t *testing.T) {
 	repo := &openaiTransportAccountRepoStub{}
 	svc := &OpenAIGatewayService{accountRepo: repo}
 	account := &Account{ID: 99, Name: "flaky", Platform: PlatformOpenAI}
@@ -261,8 +260,8 @@ func TestHandleOpenAIUpstreamTransportError_TransientFailsOverWithoutEviction(t 
 		errors.New(`Post "https://chatgpt.com/...": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`), false)
 
 	var fo *UpstreamFailoverError
-	require.True(t, errors.As(err, &fo), "transient error must return *UpstreamFailoverError")
-	require.Equal(t, http.StatusBadGateway, fo.StatusCode)
+	require.Error(t, err)
+	require.NotErrorAs(t, err, &fo)
 
 	// Transient → do NOT evict.
 	require.Empty(t, repo.tempUnschedCalls)
@@ -368,21 +367,39 @@ func TestHandleOpenAIUpstreamTransportError_PoolModeProxyAuthStillCoolsDown(t *t
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
-// context.DeadlineExceeded is NOT special-cased — a slow upstream is worth failing over.
-func TestHandleOpenAIUpstreamTransportError_DeadlineExceeded_StillFailsOver(t *testing.T) {
+func TestHandleOpenAIUpstreamTransportError_DeadlineDependsOnDelivery(t *testing.T) {
 	repo := &openaiTransportAccountRepoStub{}
 	svc := &OpenAIGatewayService{accountRepo: repo}
 	account := &Account{ID: 79, Name: "slow", Platform: PlatformOpenAI}
 	c, _ := newOpenAITransportErrTestContext()
 
-	err := svc.handleOpenAIUpstreamTransportError(context.Background(), c, account,
-		context.DeadlineExceeded, false)
-
-	var fo *UpstreamFailoverError
-	require.True(t, errors.As(err, &fo), "context.DeadlineExceeded must still return *UpstreamFailoverError")
+	for _, tc := range []struct {
+		name string
+		err  error
+		safe bool
+	}{
+		{"attempt deadline", context.DeadlineExceeded, false},
+		{"wrapped POST deadline", &url.Error{Op: "Post", Err: context.DeadlineExceeded}, false},
+		{"read deadline", &net.OpError{Op: "read", Err: context.DeadlineExceeded}, false},
+		{"dial deadline", &net.OpError{Op: "dial", Err: context.DeadlineExceeded}, true},
+		{"DNS timeout", &net.DNSError{IsTimeout: true, Err: "lookup timed out"}, true},
+		{"TLS handshake timeout", errors.New("net/http: TLS handshake timeout"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := svc.handleOpenAIUpstreamTransportError(context.Background(), c, account, tc.err, false)
+			var failover *UpstreamFailoverError
+			if tc.safe {
+				require.ErrorAs(t, err, &failover)
+				require.True(t, failover.ShouldRetryNextAccount())
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.NotErrorAs(t, err, &failover)
+			}
+		})
+	}
 }
 
-func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
+func TestForwardAsRawChatCompletions_EOFDoesNotReplay(t *testing.T) {
 	repo := &openaiTransportAccountRepoStub{}
 	upstream := &failingOpenAIHTTPUpstream{
 		err: errors.New(`Post "https://opencode.ai/zen/v1/chat/completions": EOF`),
@@ -421,10 +438,10 @@ func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
 	require.Equal(t, 1, upstream.calls)
 	require.Equal(t, proxy.URL(), upstream.proxyURL)
 	var fo *UpstreamFailoverError
-	require.True(t, errors.As(err, &fo), "transport error must trigger account failover")
-	require.Equal(t, http.StatusBadGateway, fo.StatusCode)
-	require.Empty(t, repo.tempUnschedCalls, "plain EOF is transient: fail over but do not evict")
-	require.Equal(t, 0, rec.Body.Len(), "service must not write a hard 502 before handler can fail over")
+	require.ErrorIs(t, err, upstream.err)
+	require.False(t, errors.As(err, &fo), "the upstream may have accepted this POST")
+	require.Empty(t, repo.tempUnschedCalls)
+	require.Zero(t, rec.Body.Len(), "the handler owns the response")
 
 	rawEvents, ok := c.Get(OpsUpstreamErrorsKey)
 	require.True(t, ok)
@@ -437,7 +454,7 @@ func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
 }
 
 func TestForwardAsRawChatCompletions_RecordsProxyPerAccountAttempt(t *testing.T) {
-	upstream := &failingOpenAIHTTPUpstream{err: errors.New("EOF")}
+	upstream := &failingOpenAIHTTPUpstream{err: errors.New("dial tcp 192.0.2.1:443: i/o timeout")}
 	svc := &OpenAIGatewayService{
 		accountRepo:  &openaiTransportAccountRepoStub{},
 		httpUpstream: upstream,

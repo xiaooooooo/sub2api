@@ -302,14 +302,15 @@ func TestOpenAIResponseFlush_OutputWithoutTerminalFlushesResidualWithoutFailover
 	require.Equal(t, []string{body}, flushes)
 }
 
-func TestOpenAIResponseFlush_PreambleWithoutTerminalRemainsBufferedForFailover(t *testing.T) {
+func TestOpenAIResponseFlush_PreambleWithoutTerminalRemainsBufferedWithoutReplay(t *testing.T) {
 	body := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n"
 	recorder := newOpenAIResponseFlushRecorder()
 
 	result, err := runOpenAIResponseFlushTest(recorder, io.NopCloser(strings.NewReader(body)), config.GatewayConfig{})
 
 	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
+	require.NotErrorAs(t, err, &failoverErr)
+	require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated)
 	require.NotNil(t, result)
 	gotBody, flushes := recorder.snapshot()
 	require.Empty(t, gotBody)

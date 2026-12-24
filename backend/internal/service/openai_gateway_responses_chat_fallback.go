@@ -354,8 +354,16 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 		return false
 	}
 	for _, choice := range chunk.Choices {
-		if choice.Delta.Content != nil || choice.Delta.ReasoningContent != nil || len(choice.Delta.ToolCalls) > 0 {
-			return true
+		d := choice.Delta
+		for _, text := range []*string{d.Content, d.ReasoningContent, d.Reasoning, d.Refusal} {
+			if text != nil && strings.TrimSpace(*text) != "" {
+				return true
+			}
+		}
+		for _, call := range d.ToolCalls {
+			if strings.TrimSpace(call.Function.Name) != "" || strings.TrimSpace(call.Function.Arguments) != "" {
+				return true
+			}
 		}
 	}
 	return false

@@ -20,13 +20,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Issue #8933: a CDN reset of one upstream HTTP/2 connection fails every stream
-// multiplexed on it. When the reset lands after the connection was established
-// but before any byte reaches the client, Forward must replay the request once on
-// the same account instead of failing the account over. These tests pin the
-// retry window: pre-output reset retried once, post-output reset not retried,
-// timeout/cancel not retried, and a non-replayable body not retried.
-
 const openAIResetRetryCompletedStream = "event: response.created\n" +
 	`data: {"type":"response.created","response":{"id":"resp_reset_retry","status":"in_progress"}}` + "\n\n" +
 	"event: response.output_text.delta\n" +
@@ -109,78 +102,32 @@ func openAIResetRetryStreamResponse(requestID string, body io.ReadCloser) *http.
 	}
 }
 
-// 首字节前连接被重置：同账号重放一次后成功，客户端拿到完整响应。
-func TestOpenAIForwardRetriesConnectionResetBeforeOutputOnSameAccount(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	upstream := &openAIResetRetryUpstream{
-		responses: []*http.Response{
-			openAIResetRetryStreamResponse("rid-reset-before-output", &openAIStreamReadThenErrorCloser{
-				reader: strings.NewReader(""),
-				err:    syscall.ECONNRESET,
-			}),
-			openAIResetRetryStreamResponse("rid-retry-ok", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream))),
-		},
-	}
-	c, rec, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
-
-	result, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Len(t, upstream.requests, 2, "reset before any client byte must be replayed exactly once")
-	require.Equal(t, upstream.requests[0].URL.String(), upstream.requests[1].URL.String(),
-		"the replay must stay on the same upstream endpoint/account")
-	require.Len(t, upstream.bodies, 2)
-	require.Equal(t, upstream.bodies[0], upstream.bodies[1], "the replay must resend the original request body")
-	require.Equal(t, 5, result.Usage.InputTokens)
-	require.Contains(t, rec.Body.String(), "response.completed")
-	require.NotContains(t, rec.Body.String(), "upstream_stream_read_error")
-}
-
-// 响应头到达前 TCP 连接被重置（issue 中 146/147 的形态）：同账号重放一次后成功。
-func TestOpenAIForwardRetriesTransportConnectionResetBeforeResponseHeaders(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	upstream := &openAIResetRetryUpstream{
-		errors: []error{syscall.ECONNRESET, nil},
-		responses: []*http.Response{
-			nil,
-			openAIResetRetryStreamResponse("rid-retry-after-header-reset", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream))),
-		},
-	}
-	c, rec, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
-
-	result, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Len(t, upstream.requests, 2, "a reset before response headers must be replayed exactly once")
-	require.Len(t, upstream.bodies, 2)
-	require.Equal(t, upstream.bodies[0], upstream.bodies[1], "the replay must resend the original request body")
-	require.Equal(t, 5, result.Usage.InputTokens)
-	require.Contains(t, rec.Body.String(), "response.completed")
-}
-
-// 重放本身再次被重置：整个请求只多试一次，随后按原错误返回 failover。
-func TestOpenAIForwardRetriesConnectionResetOnlyOnce(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	newResetResponse := func(requestID string) *http.Response {
-		return openAIResetRetryStreamResponse(requestID, &openAIStreamReadThenErrorCloser{
-			reader: strings.NewReader(""),
-			err:    syscall.ECONNRESET,
+// A fully consumed POST can be billed even before the first response byte.
+func TestOpenAIForwardDoesNotReplayAmbiguousConnectionReset(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		transportErr error
+	}{
+		{"before headers", syscall.ECONNRESET},
+		{"closed idle", &url.Error{Op: "Post", URL: "https://api.test", Err: errors.New("http: server closed idle connection")}},
+		{"stream before output", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &openAIResetRetryUpstream{errors: []error{tc.transportErr}, responses: []*http.Response{
+				openAIResetRetryStreamResponse("rid-reset", &openAIStreamReadThenErrorCloser{reader: strings.NewReader(""), err: syscall.ECONNRESET}),
+				openAIResetRetryStreamResponse("rid-unused", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream))),
+			}}
+			c, rec, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
+			_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover), "another account could duplicate billing")
+			require.Len(t, upstream.requests, 1)
+			require.Len(t, upstream.bodies, 1)
+			require.NotEmpty(t, upstream.bodies[0])
+			require.NotContains(t, rec.Body.String(), "response.completed")
 		})
 	}
-	upstream := &openAIResetRetryUpstream{responses: []*http.Response{
-		newResetResponse("rid-reset-first"),
-		newResetResponse("rid-reset-second"),
-	}}
-	c, _, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
-
-	_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
-
-	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.Len(t, upstream.requests, 2, "a second reset must not start a third attempt")
 }
 
 // 已经向客户端写出字节后再重置：SSE 无法续传，不得重放（回归）。
@@ -255,8 +202,7 @@ func TestOpenAIForwardDoesNotRetryConnectionResetWhenBodyIsNotReplayable(t *test
 
 	require.Error(t, err)
 	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.False(t, errors.As(err, &failoverErr))
 	require.Len(t, upstream.requests, 1, "a body that cannot be recreated must not be replayed")
 }
 
@@ -272,6 +218,12 @@ func TestOpenAIUpstreamConnectionResetClassifier(t *testing.T) {
 			Op: "read", Net: "tcp", Err: syscall.ECONNRESET,
 		}}, want: true},
 		{name: "unexpected_eof", err: io.ErrUnexpectedEOF, want: true},
+		{name: "plain_eof", err: errors.New("EOF"), want: true},
+		{name: "wrapped_eof", err: errors.New(`Post "https://upstream/v1/messages": EOF`), want: true},
+		{name: "proxy_eof", err: errors.New("proxyconnect tcp: EOF"), want: false},
+		{name: "proxy_connect_eof", err: &url.Error{Op: "Post", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: io.EOF}}, want: false},
+		{name: "proxy_connect_reset", err: &url.Error{Op: "Post", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNRESET}}, want: false},
+		{name: "read_eof", err: &url.Error{Op: "Post", Err: &net.OpError{Op: "read", Net: "tcp", Err: io.EOF}}, want: true},
 		{name: "http2_connection_lost", err: errors.New("http2: client connection lost"), want: true},
 		{name: "http2_goaway", err: errors.New("http2: server sent GOAWAY and closed the connection; LastStreamID=3"), want: true},
 		{name: "http2_stream_error", err: errors.New("stream error: stream ID 5; INTERNAL_ERROR"), want: true},
@@ -286,7 +238,7 @@ func TestOpenAIUpstreamConnectionResetClassifier(t *testing.T) {
 		{name: "unrelated", err: errors.New("boom"), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isOpenAIUpstreamConnectionResetError(tc.err))
+			require.Equal(t, tc.want, isUpstreamConnectionResetError(tc.err))
 		})
 	}
 }
@@ -304,7 +256,7 @@ func canceledOpenAIResetRetryContext() context.Context {
 }
 
 // 流式读错误在首字节前才标记为可由 Forward 重放；其他读错误保持原有 failover 语义。
-func TestOpenAIStreamReadErrorMarksConnectionResetOnlyBeforeOutput(t *testing.T) {
+func TestOpenAIStreamReadErrorAvoidsFailoverOnConnectionReset(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name      string
@@ -329,8 +281,11 @@ func TestOpenAIStreamReadErrorMarksConnectionResetOnlyBeforeOutput(t *testing.T)
 			_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, newOpenAIResetRetryAccount(), time.Now(), "gpt-5.5", "gpt-5.5")
 
 			var failoverErr *UpstreamFailoverError
-			require.ErrorAs(t, err, &failoverErr)
-			require.Equal(t, tc.wantReset, failoverErr.ConnectionResetBeforeOutput)
+			require.Error(t, err)
+			require.Equal(t, !tc.wantReset, errors.As(err, &failoverErr))
+			if tc.wantReset {
+				require.ErrorIs(t, err, tc.err)
+			}
 			require.False(t, c.Writer.Written(), "no client-visible byte before the first output")
 		})
 	}

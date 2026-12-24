@@ -32,9 +32,8 @@ var gatewayTransportFailoverBody = []byte(`{"type":"error","error":{"type":"upst
 //  2. for durable faults (expired/rejected proxy creds, dead proxy,
 //     DNS/routing) temporarily unschedules the account and logs a stable warn
 //     event that alert rules can key on;
-//  3. returns an error that is *UpstreamFailoverError (so the handler fails
-//     over to a healthy account) for all non-canceled errors, or the original
-//     error for context.Canceled (client gone — no failover, no eviction).
+//  3. allows failover except on cancellation or a broken connection where
+//     the original generation may already have been accepted.
 //
 // It deliberately does NOT write to the response: the handler owns the
 // response (failover, or a protocol-correct error once failover is exhausted).
@@ -53,14 +52,16 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 	event.Message = safeErr
 	appendOpsUpstreamError(c, event)
 
-	// Client disconnected: do NOT fail over to another account and do NOT
-	// evict this one — the upstream never had a chance to exhibit a fault.
-	if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return err
 	}
 
 	// Transport attempt left local validation; count Ollama Cloud activity.
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
+
+	if upstreamDeliveryAmbiguous(err) {
+		return err
+	}
 
 	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
 		s.tempUnscheduleTransportError(ctx, account, safeErr)

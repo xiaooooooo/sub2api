@@ -1327,13 +1327,22 @@ func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {
 	return OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0
 }
 
+func (s *OpenAIGatewayService) openAIMissingTerminalError(c *gin.Context, account *Account, passthrough bool, requestID string, accepted bool) error {
+	const message = "OpenAI stream ended before a terminal event"
+	if !accepted {
+		return s.newOpenAIStreamFailoverError(c, account, passthrough, requestID, nil, message)
+	}
+	s.recordOpenAIStreamUpstreamError(c, account, passthrough, requestID, "stream_missing_terminal", nil, message)
+	return newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
+}
+
 // Lifecycle metadata and transport heartbeats are not model output.
 func openAIStreamEventIsMetadata(eventType string) bool {
 	switch strings.TrimSpace(eventType) {
 	// Queuing and moderation metadata do not commit model output or disarm the
 	// first-output timeout; a following overload must remain safe to retry.
 	case "response.created", "response.queued", "response.in_progress", "response.metadata",
-		"codex.rate_limits", "codex.response.metadata", "keepalive":
+		"codex.rate_limits", "codex.response.metadata", "keepalive", "ping":
 		return true
 	default:
 		return false
@@ -1455,12 +1464,12 @@ func openAIStreamDataStartsClientOutput(data, eventType string) bool {
 }
 
 func openAIStreamItemHasVisibleOutput(item gjson.Result) bool {
-	if item.Get("arguments").String() != "" || item.Get("input").String() != "" || item.Get("result").String() != "" {
+	if strings.TrimSpace(item.Get("arguments").String()) != "" || strings.TrimSpace(item.Get("input").String()) != "" || strings.TrimSpace(item.Get("result").String()) != "" {
 		return true
 	}
 	for _, path := range []string{"content", "summary"} {
 		for _, part := range item.Get(path).Array() {
-			if part.Get("text").String() != "" || part.Get("transcript").String() != "" {
+			if strings.TrimSpace(part.Get("text").String()) != "" || strings.TrimSpace(part.Get("transcript").String()) != "" || strings.TrimSpace(part.Get("refusal").String()) != "" {
 				return true
 			}
 		}
@@ -1479,26 +1488,32 @@ func openAIStreamDataStartsVisibleOutput(data, eventType string) bool {
 	if eventType == "" {
 		eventType = strings.TrimSpace(gjson.Get(trimmed, "type").String())
 	}
+	if eventType == "response.audio.delta" || eventType == "response.output_audio.delta" {
+		return openAIStreamAudioHasContent(gjson.Get(trimmed, "delta").String())
+	}
 	if strings.HasSuffix(eventType, ".delta") {
 		delta := gjson.Get(trimmed, "delta")
-		return delta.Exists() && delta.String() != ""
+		return delta.Exists() && strings.TrimSpace(delta.String()) != "" && delta.Raw != "{}" && delta.Raw != "[]"
 	}
 	switch eventType {
 	case "response.output_text.done",
 		"response.reasoning_summary_text.done",
-		"response.reasoning_text.done",
-		"response.audio_transcript.done":
-		return gjson.Get(trimmed, "text").String() != ""
+		"response.reasoning_text.done":
+		return strings.TrimSpace(gjson.Get(trimmed, "text").String()) != ""
+	case "response.audio_transcript.done", "response.output_audio_transcript.done":
+		return hasOutputString(gjson.Parse(trimmed), "transcript", "text")
+	case "response.refusal.done":
+		return strings.TrimSpace(gjson.Get(trimmed, "refusal").String()) != ""
 	case "response.function_call_arguments.done":
-		return gjson.Get(trimmed, "arguments").String() != ""
+		return strings.TrimSpace(gjson.Get(trimmed, "arguments").String()) != ""
 	case "response.custom_tool_call_input.done":
-		return gjson.Get(trimmed, "input").String() != ""
+		return strings.TrimSpace(gjson.Get(trimmed, "input").String()) != ""
 	case "response.image_generation_call.partial_image":
-		return gjson.Get(trimmed, "partial_image_b64").String() != ""
+		return strings.TrimSpace(gjson.Get(trimmed, "partial_image_b64").String()) != ""
 	case "response.content_part.added", "response.content_part.done",
 		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
 		part := gjson.Get(trimmed, "part")
-		return part.Get("text").String() != "" || part.Get("transcript").String() != ""
+		return strings.TrimSpace(part.Get("text").String()) != "" || strings.TrimSpace(part.Get("transcript").String()) != "" || strings.TrimSpace(part.Get("refusal").String()) != ""
 	case "response.output_item.added", "response.output_item.done":
 		return openAIStreamItemHasVisibleOutput(gjson.Get(trimmed, "item"))
 	case "response.completed", "response.done":
@@ -1511,19 +1526,44 @@ func openAIStreamDataStartsVisibleOutput(data, eventType string) bool {
 	return false
 }
 
-// openAIStreamDataStartsSemanticTTFT 保留 900194fab 之前的 first_token_ms
-// 口径：跳过 Responses preamble 后，首个语义 SSE 事件即视为首 token。
+// PCM silence encoded as base64 contains only zero sextets and padding.
+// Preserve the original event in the stream even when it does not start TTFT.
+func openAIStreamAudioHasContent(delta string) bool {
+	return strings.Trim(delta, "A= \t\r\n") != ""
+}
+
+// Semantic timing still accepts structural progress but skips blank payloads.
 func openAIStreamDataStartsSemanticTTFT(data, eventType string) bool {
 	trimmed := strings.TrimSpace(data)
 	if trimmed == "" || trimmed == "[DONE]" {
 		return false
 	}
 	eventType = strings.TrimSpace(eventType)
-	if eventType == "" && gjson.Valid(trimmed) {
+	if !gjson.Valid(trimmed) {
+		return false
+	}
+	if eventType == "" {
 		eventType = strings.TrimSpace(gjson.Get(trimmed, "type").String())
 	}
+	// Timing and the replay boundary are deliberately independent: even a
+	// space already forwarded to the client must prevent replay of the turn.
 	switch eventType {
-	case "response.failed":
+	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.audio.delta", "response.output_audio.delta", "response.audio_transcript.delta", "response.output_audio_transcript.delta",
+		"response.refusal.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
+		"response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done",
+		"response.audio_transcript.done", "response.output_audio_transcript.done", "response.refusal.done",
+		"response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+		"response.function_call_arguments.done", "response.custom_tool_call_input.done",
+		"response.completed", "response.done":
+		return openAIStreamDataStartsVisibleOutput(trimmed, eventType)
+	case "response.output_item.added", "response.output_item.done":
+		item := gjson.Get(trimmed, "item")
+		if item.Get("type").String() == "message" {
+			return openAIStreamItemHasVisibleOutput(item)
+		}
+		return true
+	case "", "response.failed":
 		return false
 	case "error":
 		payload := []byte(trimmed)
@@ -2336,6 +2376,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	ttftMode := s.openAITTFTMode(ctx)
 	clientDisconnected := false
 	sawDone := false
+	upstreamAccepted := false
 	sawTerminalEvent := false
 	sawFailedEvent := false
 	failedRequestScoped := false
@@ -2487,6 +2528,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			upstreamAccepted = upstreamAccepted || openAIStreamAccepted(rawEventType)
 			eventTimes.observe(rawEventType, trimmedData)
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {
@@ -2730,6 +2772,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return resultWithUsage(), err
 		}
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			if upstreamAccepted || upstreamDeliveryAmbiguous(err) {
+				return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
+			}
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(err.Error()); errText != "" {
 				msg += ": " + errText
@@ -2762,8 +2807,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			zap.String("upstream_request_id", upstreamRequestID),
 		).Info("OpenAI passthrough 上游流在未收到 [DONE] 时结束，疑似断流")
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
-			return resultWithUsage(),
-				s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, nil, "OpenAI stream ended before a terminal event")
+			return resultWithUsage(), s.openAIMissingTerminalError(c, account, true, upstreamRequestID, upstreamAccepted)
 		}
 		s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
 		return resultWithUsage(), errors.New("stream usage incomplete: missing terminal event")

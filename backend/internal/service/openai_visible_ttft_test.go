@@ -11,7 +11,36 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestBlankFramesDoNotStartTTFT(t *testing.T) {
+	var events openAIStreamEvents
+	for _, event := range []string{
+		`{"type":"response.content_part.added","part":{"type":"output_text","text":" "}}`,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[]}}`,
+		`{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":" "}]}]}}`,
+		`{"type":"response.done","response":{"usage":{"output_tokens":2}}}`,
+		`{"type":"response.output_text.delta","delta":" \n\t"}`,
+		`{"type":"response.output_text.done","text":" "}`,
+		`{"type":"response.content_part.done","part":{"type":"output_text","text":" "}}`,
+		`{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":" "}]}}`,
+		`{"type":"response.audio.delta","delta":"AAAAAA=="}`,
+		`{"type":"ping"}`,
+		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":" "}}`,
+		`invalid JSON`,
+	} {
+		events.observe(gjson.Get(event, "type").String(), event)
+		require.True(t, events.text.IsZero(), event)
+		for _, mode := range []string{OpenAITTFTModeVisible, OpenAITTFTModeSemantic} {
+			require.False(t, openAIStreamDataStartsTTFT(event, "", false, mode), event)
+		}
+	}
+	events.observe("response.output_text.delta", `{"delta":"ok"}`)
+	require.False(t, events.text.IsZero())
+	require.True(t, openAIStreamDataStartsVisibleOutput(`{"type":"response.output_audio_transcript.done","transcript":"ok"}`, ""))
+	require.True(t, openAIStreamDataStartsVisibleOutput(`{"type":"response.audio.delta","delta":"AAAB"}`, ""))
+}
 
 func TestOpenAIVisibleOutputClassification(t *testing.T) {
 	tests := []struct {
@@ -97,7 +126,12 @@ func TestOpenAINativeMetadataAndKeepaliveDoNotDisarmFirstOutputTimeout(t *testin
 	_, err := svc.handleStreamingResponse(context.Background(), resp, c, account, time.Now(), "test-model", "test-model")
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
+	// response.created confirms acceptance even though no model output arrived.
+	require.False(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.SafeToFailoverAfterWrite)
 	// Only the upstream keepalive event reaches the client; it is not output.
 	require.Equal(t, "data: {\"type\":\"keepalive\"}\n\n", recorder.Body.String())
 	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c))

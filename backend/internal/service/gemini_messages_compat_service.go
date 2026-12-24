@@ -1258,9 +1258,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
-			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
-			var failoverErr *UpstreamFailoverError
-			if action == "countTokens" && errors.As(transportErr, &failoverErr) {
+			// 本地估算无需重发请求，即使上游断连也可以完成计数。
+			if action == "countTokens" && ctx.Err() == nil && !errors.Is(transportErr, context.Canceled) {
 				estimated := estimateGeminiCountTokens(body)
 				c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 				return &ForwardResult{
@@ -2342,7 +2341,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 						},
 					})
 				}
-				if firstTokenMs == nil {
+				if firstTokenMs == nil && strings.TrimSpace(delta) != "" {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
@@ -2400,7 +2399,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 				}
 
-				if firstTokenMs == nil {
+				if firstTokenMs == nil && strings.TrimSpace(delta) != "" {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
@@ -2450,6 +2449,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					openToolIndex = nextBlockIndex
 					openToolName = name
 					nextBlockIndex++
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
 					sawToolUse = true
 
 					writeSSE(c.Writer, "content_block_start", map[string]any{
@@ -3023,7 +3026,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 						finished = true
 					}
 
-					if firstTokenMs == nil {
+					if firstTokenMs == nil && geminiDataHasOutput(rawBytes) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}

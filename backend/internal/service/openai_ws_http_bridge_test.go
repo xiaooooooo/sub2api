@@ -774,12 +774,16 @@ func TestProxyOpenAIWSHTTPBridgeTurnTransportErrorFailoverSafety(t *testing.T) {
 		wantFailover bool
 		wantWrites   int
 	}{
-		{name: "first_turn_fails_over_before_downstream_event", turn: 1, wantFailover: true},
+		{name: "first_turn_eof_has_ambiguous_delivery", turn: 1},
+		{name: "first_turn_dial_failure_can_fail_over", turn: 1, wantFailover: true},
 		{name: "later_turn_does_not_replay_completed_turns", turn: 2, wantWrites: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream := &httpUpstreamRecorder{err: io.EOF}
+			if tt.wantFailover {
+				upstream.err = errors.New("dial tcp: connection refused")
+			}
 			svc := &OpenAIGatewayService{
 				cfg:          &config.Config{},
 				httpUpstream: upstream,

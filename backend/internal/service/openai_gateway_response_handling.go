@@ -256,6 +256,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// 否则下游 SDK（例如 OpenCode）会因为类型校验失败而报错。
 	errorEventSent := false
 	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
+	upstreamAccepted := false
 	sawTerminalEvent := false
 	sawFailedEvent := false
 	failedRequestScoped := false
@@ -280,6 +281,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
+	// This is only for local interruptions, never an explicit upstream
+	// rejection. An accepted turn can be billable before its first flush.
+	guardPreOutputFailure := func(failure *UpstreamFailoverError) {
+		if upstreamAccepted || eventStartsClientOutput {
+			failure.preventReplay()
+			return
+		}
+		failure.SafeToFailoverAfterWrite = true
+	}
 	handlePendingWriteError := func(err error) {
 		if firstOutputStage != nil && !firstOutputStage.closed {
 			message := "OpenAI first-output staging failed"
@@ -288,7 +298,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			logger.LegacyPrintf("service.openai_gateway", "%s: account=%d model=%s error=%v", message, account.ID, originalModel, err)
 			failoverErr := s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, message)
-			failoverErr.SafeToFailoverAfterWrite = true
+			guardPreOutputFailure(failoverErr)
 			streamEarlyErr = failoverErr
 			_ = resp.Body.Close()
 			return
@@ -420,14 +430,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			s.clearOpenAIProxyStreamDisconnect(account)
 		}
 		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
-			return resultWithUsage(), s.newOpenAIStreamFailoverError(
-				c,
-				account,
-				false,
-				upstreamRequestID,
-				nil,
-				"OpenAI stream ended before a terminal event",
-			)
+			return resultWithUsage(), s.openAIMissingTerminalError(c, account, false, upstreamRequestID, upstreamAccepted)
 		}
 		flushPending("Client disconnected during final flush, returning collected usage")
 		if !sawTerminalEvent {
@@ -455,7 +458,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				c, account, false, upstreamRequestID, nil,
 				"OpenAI SSE line exceeds guarded first-output limit",
 			)
-			failoverErr.SafeToFailoverAfterWrite = true
+			guardPreOutputFailure(failoverErr)
 			return resultWithUsage(), failoverErr, true
 		}
 		if errors.Is(scanErr, errSSETransportLimit) && stageFirstOutput && !firstOutputProgressObserved {
@@ -464,7 +467,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				c, account, false, upstreamRequestID, nil,
 				"OpenAI SSE event exceeds first-output transport limit: "+scanErr.Error(),
 			)
-			failoverErr.SafeToFailoverAfterWrite = true
+			guardPreOutputFailure(failoverErr)
 			return resultWithUsage(), failoverErr, true
 		}
 		if errors.Is(scanErr, bufio.ErrTooLong) && stageFirstOutput && !firstOutputProgressObserved {
@@ -473,7 +476,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				c, account, false, upstreamRequestID, nil,
 				"OpenAI SSE line exceeds guarded first-output limit",
 			)
-			failoverErr.SafeToFailoverAfterWrite = true
+			guardPreOutputFailure(failoverErr)
 			return resultWithUsage(), failoverErr, true
 		}
 		if sawTerminalEvent {
@@ -505,11 +508,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
 			}
+			if upstreamAccepted || upstreamDeliveryAmbiguous(scanErr) {
+				return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
+			}
 			failoverErr := s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, msg)
-			// A reset/EOF before the first client byte is the shared-connection
-			// incident from #8933, not an account failure: Forward replays it once
-			// on the same account instead of switching accounts.
-			failoverErr.ConnectionResetBeforeOutput = isOpenAIUpstreamConnectionResetError(scanErr)
 			return resultWithUsage(), failoverErr, true
 		}
 		// 客户端已断开时，上游出错仅影响体验，不影响计费；返回已收集 usage
@@ -559,6 +561,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			upstreamAccepted = upstreamAccepted || openAIStreamAccepted(eventType)
 			eventTimes.observe(eventType, data)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
@@ -1067,11 +1070,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					c, account, false, upstreamRequestID, nil,
 					"OpenAI upstream stream idle timeout before model output", mappedModel, resp.Header,
 				)
-				// Only keepalive comments can have reached the client. Joining the
-				// first-output failover budget also bounds the replay to one account
-				// switch, so one stalled request cannot walk the whole pool and apply
-				// HandleStreamTimeout to every account it touches.
-				failoverErr.SafeToFailoverAfterWrite = true
+				// Unaccepted streams share the one-switch first-output budget.
+				guardPreOutputFailure(failoverErr)
 				return resultWithUsage(), failoverErr
 			}
 			// Grok: short cool + account failover when no client-visible bytes
@@ -1081,7 +1081,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				s.tempUnscheduleGrok(ctx, account, grokStreamIdleCooldown, "grok stream idle timeout")
 				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
 					_ = resp.Body.Close()
-					return resultWithUsage(), grokStreamIdleFailoverError(account, streamInterval)
+					failoverErr := grokStreamIdleFailoverError(account, streamInterval)
+					guardPreOutputFailure(failoverErr)
+					return resultWithUsage(), failoverErr
 				}
 			}
 			sendErrorEvent("stream_timeout", "Upstream response stream timed out")
@@ -1098,13 +1100,26 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			_ = resp.Body.Close()
 			for ev := range events {
+				// The timer may win select while a lifecycle frame is queued.
+				// Observe it without flushing the timed-out attempt to the client.
+				queueBudget.release(len(ev.line))
+				if kind, ok := extractOpenAISSEEventLine(ev.line); ok {
+					pendingSSEEventType = kind
+				} else if data, ok := extractOpenAISSEDataLine(ev.line); ok {
+					kind := effectiveOpenAISSEEventType([]byte(data), pendingSSEEventType)
+					upstreamAccepted = upstreamAccepted || openAIStreamAccepted(kind) || openAIStreamDataStartsClientOutput(data, kind)
+				} else if ev.line == "" {
+					pendingSSEEventType = ""
+				}
 				markEventProcessed(ev)
 			}
-			return resultWithUsage(), s.newOpenAIFirstOutputTimeoutError(
+			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffort,
 				firstOutputTimeout, "semantic_output", resp.Header,
 			)
+			guardPreOutputFailure(timeoutErr)
+			return resultWithUsage(), timeoutErr
 
 		case <-keepaliveCh:
 			if clientDisconnected || failureDelivered {

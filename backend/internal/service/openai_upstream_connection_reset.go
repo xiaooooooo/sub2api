@@ -5,26 +5,18 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"strings"
 	"syscall"
-
-	"github.com/gin-gonic/gin"
 )
 
-// Issue #8933: a CDN in front of the upstream can reset one HTTP/2 TCP
-// connection, failing every request multiplexed on it. The upstream keeps
-// reading the body and bills the request in full, while the gateway never
-// receives the stream (or its usage). When the connection dies after it was
-// established but before any byte reached the client, replaying the request
-// once on the same account recovers the request without blaming the account:
-// the shared connection failed, not the credential.
-
+// A broken stream can still be executing and billable upstream. The absence
+// of downstream bytes is not proof that a generation request is safe to replay.
 // openAIUpstreamConnectionResetMarkers are transport error texts that mean the
 // established connection or one of its streams was torn down, as opposed to a
 // dial/proxy/timeout failure where replaying would only repeat the failure.
 var openAIUpstreamConnectionResetMarkers = []string{
-	"connection reset by peer",
+	"http: server closed idle connection",
+	"connection reset",
 	"connection was forcibly closed",
 	"unexpected eof",
 	"broken pipe",
@@ -33,7 +25,7 @@ var openAIUpstreamConnectionResetMarkers = []string{
 	"stream error: stream id",
 }
 
-// openAIUpstreamNonResetMarkers veto a replay even when the wrapped error text
+// openAIUpstreamNonResetMarkers exclude errors even when the wrapped error text
 // also carries a reset signature. Dial, DNS and deadline failures need
 // different handling and must keep their existing classification.
 var openAIUpstreamNonResetMarkers = []string{
@@ -48,11 +40,53 @@ var openAIUpstreamNonResetMarkers = []string{
 	"context canceled",
 }
 
-// isOpenAIUpstreamConnectionResetError reports whether err is a reset/EOF that
+// A per-attempt deadline can expire after a complete POST, even if the
+// caller's context is still live. Only known pre-connect timeouts can fail over.
+func upstreamDeliveryAmbiguous(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isUpstreamConnectionResetError(err) {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		switch op.Op {
+		case "dial", "proxyconnect":
+			return false
+		case "read", "write":
+			return op.Timeout()
+		}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "timeout awaiting response headers") || strings.Contains(message, "timeout exceeded while awaiting headers") {
+		return true
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(message, "context deadline exceeded") {
+		return false
+	}
+	return !strings.Contains(message, "dial tcp") && !strings.Contains(message, "tls handshake") && !strings.Contains(message, "proxyconnect")
+}
+
+// An upstream can accept a turn before there is anything to flush downstream.
+// Explicit rejection events still follow their own retry policy.
+func openAIStreamAccepted(eventType string) bool {
+	switch eventType {
+	case "response.created", "response.queued", "response.in_progress":
+		return true
+	}
+	return false
+}
+
+// isUpstreamConnectionResetError reports whether err is a reset/EOF that
 // happened on an already-established upstream connection. Timeouts, context
 // cancellation and dialing failures are explicitly excluded: they are not the
-// shared-connection incident this retry is meant to absorb.
-func isOpenAIUpstreamConnectionResetError(err error) bool {
+// shared-connection incident that can leave an ambiguous delivery state.
+func isUpstreamConnectionResetError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -67,7 +101,7 @@ func isOpenAIUpstreamConnectionResetError(err error) bool {
 	// established connection: nothing was sent upstream yet, so the normal
 	// reachability handling must own it.
 	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
 		return false
 	}
 	if errors.Is(err, syscall.ECONNRESET) ||
@@ -83,52 +117,14 @@ func isOpenAIUpstreamConnectionResetError(err error) bool {
 			return false
 		}
 	}
+	// Some HTTP adapters retain only the text of the original io.EOF.
+	if lower == "eof" || strings.HasSuffix(lower, ": eof") {
+		return true
+	}
 	for _, marker := range openAIUpstreamConnectionResetMarkers {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
 	return false
-}
-
-// openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin reports a plugin hand-off
-// that may already have executed upstream. Replaying it could duplicate side
-// effects (and billing), so the reset retry is skipped — the same guard
-// handleOpenAIUpstreamTransportError applies before failing over.
-func openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err error) bool {
-	var pluginErr *PluginTransportError
-	return errors.As(err, &pluginErr) && pluginErr != nil && pluginErr.RequestSent
-}
-
-// openAIUpstreamResetRetryAllowed reports whether the attempt that just failed
-// may be replayed once on the same account. The window is deliberately narrow:
-//   - the failure is a connection reset/EOF (see the classifier above);
-//   - the client is still connected, so the replay has a reader;
-//   - the request body can be re-created;
-//   - no byte reached the client for this attempt. Non-semantic keepalive
-//     comments are excluded, matching the existing first-output failover
-//     accounting: they carry no model output, so replaying cannot duplicate
-//     content the client already consumed.
-func openAIUpstreamResetRetryAllowed(
-	c *gin.Context,
-	req *http.Request,
-	clientCtx context.Context,
-	outputSizeBefore int,
-	connectionReset bool,
-) bool {
-	if !connectionReset {
-		return false
-	}
-	if c == nil || c.Writer == nil || req == nil || req.GetBody == nil {
-		// Without GetBody the consumed request body cannot be replayed; replaying
-		// would send an empty/partial payload and bill a second broken attempt.
-		return false
-	}
-	if clientCtx != nil && clientCtx.Err() != nil {
-		return false
-	}
-	if IsResponseCommitted(c) {
-		return false
-	}
-	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
 }

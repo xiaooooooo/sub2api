@@ -126,6 +126,38 @@ func newOpenAIPassthroughKeepaliveContext(t *testing.T) (*gin.Context, *httptest
 	return c, rec, writer
 }
 
+func TestResponsesPingBeforeOverloadAllowsFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newHandler func(*testing.T, service.HTTPUpstream) *OpenAIGatewayHandler
+	}{
+		{"native", newOpenAIResponsesFailoverTestHandler},
+		{"passthrough", newOpenAIPassthroughKeepaliveHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := func(body string) *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}
+			}
+			for _, ping := range []string{`data: {"type":"ping"}`, "event: ping\ndata: {}"} {
+				upstream := &openAIPassthroughKeepaliveUpstream{responses: []*http.Response{
+					stream(ping + "\n\n" + openAIPassthroughKeepaliveOverloadedSSE),
+					stream(openAIPassthroughKeepaliveSuccessSSE),
+				}}
+				c, rec, _ := newOpenAIPassthroughKeepaliveContext(t)
+				tc.newHandler(t, upstream).Responses(c)
+				require.Equal(t, []int64{1, 2}, upstream.callIDs(), ping)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Contains(t, rec.Body.String(), "response.completed")
+				require.NotContains(t, rec.Body.String(), "Overloaded")
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayHandlerResponsesPassthroughKeepaliveFailoverAcrossAttempts(t *testing.T) {
 	firstBody, firstWriter := io.Pipe()
 	sseHeader := func() http.Header { return http.Header{"Content-Type": []string{"text/event-stream"}} }

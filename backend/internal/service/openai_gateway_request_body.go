@@ -943,13 +943,18 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 	if !knownStoreFalse && gjson.GetBytes(body, "store").Type != gjson.False {
 		return body, false, nil
 	}
-	root := parseRawJSONView(body)
-	input := root.Get("input")
+	return normalizeOpenAIAPIKeyStoreFalseReasoningReplayWithInput(body, parseRawJSONView(body).Get("input"), false)
+}
+
+// Callers have established store=false or compact mode. The ingress validation
+// marker covers JSON syntax only, so still check UTF-8 here.
+func normalizeOpenAIAPIKeyStoreFalseReasoningReplayWithInput(body []byte, input gjson.Result, bodyValidated bool) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
-	if !root.IsObject() || !gjson.ValidBytes(body) || !utf8.Valid(body) || hasDuplicateJSONObjectKeys(root) {
-		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
+	root := parseRawJSONView(body)
+	if !root.IsObject() || (!bodyValidated && !gjson.ValidBytes(body)) || !utf8.Valid(body) || hasDuplicateJSONObjectKeys(root) {
+		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, true)
 	}
 
 	// Only reasoning metadata needs decoding. Keep large image/tool results as
@@ -968,15 +973,22 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 			return false
 		}
 		typ := strings.TrimSpace(item.Get("type").String())
-		id := strings.TrimSpace(item.Get("id").String())
-		encrypted := item.Get("encrypted_content")
-		if (typ == "reasoning" && (encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "")) ||
-			(typ == "item_reference" && strings.HasPrefix(id, "rs_")) {
-			changed = true
-			return true
+		var stripID, addSummary bool
+		switch typ {
+		case "reasoning":
+			encrypted := item.Get("encrypted_content")
+			if encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "" {
+				changed = true
+				return true
+			}
+			stripID = strings.HasPrefix(strings.TrimSpace(item.Get("id").String()), "rs_")
+			addSummary = item.Get("summary").Type == gjson.Null
+		case "item_reference":
+			if strings.HasPrefix(strings.TrimSpace(item.Get("id").String()), "rs_") {
+				changed = true
+				return true
+			}
 		}
-		stripID := typ == "reasoning" && strings.HasPrefix(id, "rs_")
-		addSummary := typ == "reasoning" && item.Get("summary").Type == gjson.Null
 		stripCallID := shouldStripOpenAIResponsesNonPairCallID(typ) && item.Get("call_id").Exists()
 		if !stripID && !addSummary && !stripCallID {
 			items = append(items, item.Raw)
@@ -1006,7 +1018,7 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 		return true
 	})
 	if fallback {
-		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
+		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, true)
 	}
 	if itemErr != nil {
 		return body, false, fmt.Errorf("normalize API-key store=false reasoning replay: %w", itemErr)
@@ -1966,6 +1978,40 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
 	if openai.GPT63ModelID(model) == "" {
 		return body, nil
+	}
+	// Scan only validated objects. The raw visitor skips large escaped input
+	// strings without allocating a decoded copy. Escaped keys and requests
+	// needing edits use the original path lookups and rewrite order below.
+	if parseRawJSONView(body).IsObject() && gjson.ValidBytes(body) {
+		var requested, nested, top, output gjson.Result
+		plain := visitValidatedOpenAIObjectFields(body, func(key, value []byte) bool {
+			switch string(key) {
+			case `"model"`:
+				if !requested.Exists() {
+					requested = parseRawJSONView(value)
+				}
+			case `"reasoning"`:
+				if !nested.Exists() {
+					nested = parseRawJSONView(value).Get("effort")
+				}
+			case `"reasoning_effort"`:
+				if !top.Exists() {
+					top = parseRawJSONView(value)
+				}
+			case `"output_config"`:
+				if !output.Exists() {
+					output = parseRawJSONView(value).Get("effort")
+				}
+			case `"temperature"`, `"top_p"`, `"top_logprobs"`, `"logprobs"`:
+				return false
+			case `"include"`:
+				return !bytes.Contains(value, []byte("logprobs")) && !JSONMayEscapePlainASCII(value)
+			}
+			return true
+		})
+		if plain {
+			return body, validateGPT61EffortFields(model, requested.String(), nested.String(), top.String(), output.String())
+		}
 	}
 	if err := validateGPT61RawEffort(body, model); err != nil {
 		return body, err
@@ -3573,12 +3619,18 @@ func validateGPT61RawEffort(body []byte, model string) error {
 	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
-	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+	return validateGPT61EffortFields(model, gjson.GetBytes(body, "model").String(),
+		gjson.GetBytes(body, "reasoning.effort").String(), gjson.GetBytes(body, "reasoning_effort").String(),
+		gjson.GetBytes(body, "output_config.effort").String())
+}
+
+func validateGPT61EffortFields(model, requested, nested, top, output string) error {
+	for _, effort := range []string{nested, top, output} {
+		if err := openai.ValidateGPT61ReasoningEffort(model, effort); err != nil {
 			return err
 		}
 	}
-	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
+	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(requested)
 	for _, effort := range []string{"none", "minimal"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)

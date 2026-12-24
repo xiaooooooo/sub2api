@@ -37,6 +37,18 @@ func (p *GatewayPauses) Active(target PauseTarget) bool {
 	return row.Status == "fallback" && !row.Until.IsZero() && time.Now().Before(row.Until)
 }
 
+// GzipAccepted distinguishes a successful compressed request from a
+// non-specific error. An expired observation allows one new probe.
+func (p *GatewayPauses) GzipAccepted(target PauseTarget) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	row := p.state[target]
+	p.mu.RUnlock()
+	return row.Status == "not_rejected" && time.Now().Before(row.Until)
+}
+
 func (p *GatewayPauses) Record(target PauseTarget, until time.Time) {
 	if p == nil || len(target.Model) > 256 || len(target.Host) > 512 {
 		return
@@ -82,6 +94,10 @@ func (p *GatewayPauses) Observe(target PauseTarget, status string) {
 		}
 	}
 	now := time.Now()
+	// A late success must not undo a more recent explicit rejection.
+	if row := p.state[target]; target.Feature == "gzip" && row.Status == "fallback" && now.Before(row.Until) {
+		return
+	}
 	p.state[target] = GatewayPause{PauseTarget: target, Status: status, ObservedAt: now, Until: now.Add(7 * 24 * time.Hour)}
 }
 

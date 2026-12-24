@@ -18,7 +18,7 @@ import (
 
 // ---------------------------------------------------------------------------
 // Gemini 传输层失败（Do 返回非 HTTP 错误）的契约，三条转发路径一致：
-//   - 不在同账号上重试，单次尝试后立即返回 *UpstreamFailoverError(502) 交给 handler 换号；
+//   - 建连失败可换号，已建立连接后出现 EOF 或 reset 则停止重发；
 //   - service 不写客户端响应；
 //   - 瞬时故障不摘号，持久性故障临时摘号；
 //   - 客户端断开原样返回，不换号、不摘号；
@@ -51,7 +51,7 @@ func requireGeminiTransportFailover(t *testing.T, err error) *UpstreamFailoverEr
 
 func TestGeminiForwardNative_TransientTransportErrorFailsOverWithoutRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	svc, httpStub, repo := newGeminiTransportErrorService(errors.New(`Post "https://upstream/v1beta/models/gemini-2.5-flash:generateContent": EOF`))
+	svc, httpStub, repo := newGeminiTransportErrorService(errors.New("dial tcp 192.0.2.1:443: i/o timeout"))
 	c, rec := newGeminiNativeTestContext(t)
 
 	start := time.Now()
@@ -124,7 +124,7 @@ func TestGeminiForwardNative_CountTokensTransportErrorFallsBackToEstimate(t *tes
 	require.Contains(t, rec.Body.String(), `"totalTokens"`)
 }
 
-func TestGeminiForward_TransportErrorFailsOverWithoutRetry(t *testing.T) {
+func TestGeminiForward_ResetDoesNotReplayOrFailOver(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc, httpStub, repo := newGeminiTransportErrorService(errors.New("read tcp 10.0.0.1:1234->1.2.3.4:443: read: connection reset by peer"))
 	rec := httptest.NewRecorder()
@@ -135,13 +135,15 @@ func TestGeminiForward_TransportErrorFailsOverWithoutRetry(t *testing.T) {
 	result, err := svc.Forward(context.Background(), c, geminiPoolModeAPIKeyAccount(), body)
 
 	require.Nil(t, result)
-	requireGeminiTransportFailover(t, err)
+	require.ErrorContains(t, err, "connection reset")
+	var failover *UpstreamFailoverError
+	require.False(t, errors.As(err, &failover))
 	require.Equal(t, 1, httpStub.calls, "不应在同账号上重试")
 	require.Zero(t, repo.calls)
-	require.False(t, c.Writer.Written(), "换号场景不应写客户端响应")
+	require.False(t, c.Writer.Written(), "由外层统一返回错误")
 }
 
-func TestGeminiForwardAsChatCompletions_TransportErrorFailsOverWithoutRetry(t *testing.T) {
+func TestGeminiForwardAsChatCompletions_EOFDoesNotReplay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc, httpStub, repo := newGeminiTransportErrorService(errors.New("EOF"))
 	rec := httptest.NewRecorder()
@@ -152,8 +154,21 @@ func TestGeminiForwardAsChatCompletions_TransportErrorFailsOverWithoutRetry(t *t
 	result, err := svc.ForwardAsChatCompletions(context.Background(), c, geminiPoolModeAPIKeyAccount(), body)
 
 	require.Nil(t, result)
-	requireGeminiTransportFailover(t, err)
+	require.ErrorContains(t, err, "EOF")
+	var failover *UpstreamFailoverError
+	require.False(t, errors.As(err, &failover))
 	require.Equal(t, 1, httpStub.calls, "不应在同账号上重试")
 	require.Zero(t, repo.calls)
-	require.False(t, c.Writer.Written(), "换号场景不应写客户端响应")
+	require.False(t, c.Writer.Written(), "由外层统一返回错误")
+}
+
+func TestGeminiForwardNative_CountTokensCanceledSkipsEstimate(t *testing.T) {
+	svc, httpStub, _ := newGeminiTransportErrorService(context.Canceled)
+	c, rec := newGeminiNativeTestContext(t)
+	result, err := svc.ForwardNative(context.Background(), c, geminiPoolModeAPIKeyAccount(),
+		"gemini-2.5-flash", "countTokens", false, []byte(geminiTransportTestNativeBody))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+	require.Equal(t, 1, httpStub.calls)
+	require.Empty(t, rec.Body.String())
 }

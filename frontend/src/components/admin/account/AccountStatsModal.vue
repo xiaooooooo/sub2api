@@ -356,6 +356,31 @@
                   formatDuration(stats.summary.avg_duration_ms)
                 }}</span>
               </div>
+              <template v-if="stats.summary.ttft_samples != null">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs text-gray-500 dark:text-gray-400">{{
+                    t('admin.accounts.stats.ttftSamples')
+                  }}</span>
+                  <span class="text-sm font-semibold text-gray-900 dark:text-white">{{
+                    formatNumber(stats.summary.ttft_samples)
+                  }}</span>
+                </div>
+                <div
+                  v-for="metric in ttftMetrics"
+                  :key="metric.label"
+                  class="flex items-center justify-between"
+                >
+                  <span class="text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.accounts.stats.ttft') }} {{ metric.label }}
+                  </span>
+                  <span class="text-sm font-semibold text-gray-900 dark:text-white">{{
+                    metric.value == null ? '—' : formatDuration(metric.value)
+                  }}</span>
+                </div>
+                <p v-if="stats.summary.ttft_samples > 0" class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.accounts.stats.ttftScope') }}
+                </p>
+              </template>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{
                   t('admin.accounts.stats.daysActive')
@@ -750,6 +775,12 @@ const formatTokens = (value: number): string => {
   }
   return value.toLocaleString()
 }
+
+const ttftMetrics = computed(() => [
+  { label: 'P50', value: stats.value?.summary.ttft_p50_ms },
+  { label: 'P95', value: stats.value?.summary.ttft_p95_ms },
+  { label: 'P99', value: stats.value?.summary.ttft_p99_ms }
+])
 
 const formatDuration = (ms: number): string => {
   if (ms >= 1000) {

@@ -1066,9 +1066,16 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		actualDaysUsed = 1
 	}
 
-	avgQuery := "SELECT COALESCE(AVG(duration_ms), 0) as avg_duration_ms FROM usage_logs WHERE account_id = $1 AND created_at >= $2 AND created_at < $3"
+	avgQuery := `SELECT COALESCE(AVG(duration_ms), 0),
+        COUNT(*) FILTER (WHERE stream AND first_token_ms >= 0),
+        percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE stream AND first_token_ms >= 0),
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE stream AND first_token_ms >= 0),
+        percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE stream AND first_token_ms >= 0)
+        FROM usage_logs WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`
 	var avgDuration float64
-	if err := scanSingleRow(ctx, r.sql, avgQuery, []any{accountID, startTime, endTime}, &avgDuration); err != nil {
+	var samples int64
+	var p50, p95, p99 *float64
+	if err := scanSingleRow(ctx, r.sql, avgQuery, []any{accountID, startTime, endTime}, &avgDuration, &samples, &p50, &p95, &p99); err != nil {
 		return nil, err
 	}
 
@@ -1085,6 +1092,10 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		AvgDailyRequests:  float64(totalRequests) / float64(actualDaysUsed),
 		AvgDailyTokens:    float64(totalTokens) / float64(actualDaysUsed),
 		AvgDurationMs:     avgDuration,
+		TTFTSamples:       samples,
+		TTFTP50Ms:         p50,
+		TTFTP95Ms:         p95,
+		TTFTP99Ms:         p99,
 	}
 
 	todayStr := timezone.Now().Format("2006-01-02")

@@ -20,6 +20,8 @@ import (
 
 // RateLimitService 处理限流和过载状态管理
 type RateLimitService struct {
+	passiveWrites         passiveUsageWriter
+	anthropicWindowBlocks sync.Map // account ID -> *anthropicWindowBlock
 	accountRepo           AccountRepository
 	usageRepo             UsageLogRepository
 	cfg                   *config.Config
@@ -372,19 +374,31 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	// It must take precedence over user-configured 429 temp-unsched rules,
 	// otherwise a broad "rate limit" keyword rule can shorten a multi-hour
 	// cooldown to a local temporary pause.
+	var weeklyFallback *anthropicWindowLimit
 	if statusCode == http.StatusTooManyRequests && account.Platform == PlatformAnthropic {
+		limit := selectAnthropicExhaustedWindow(headers, time.Now())
+		// A weekly rejection alone can be model-specific. Only a confirmed
+		// shared quota may preempt Fable handling and configured 429 rules.
+		if limit != nil && limit.window == "7d" && !isAnthropicWindowExceeded(headers, "7d") {
+			if !anthropicWindowExhausted(headers, "7d_oi") {
+				weeklyFallback = limit
+			}
+			limit = nil
+		}
+		// The scheduler reads the account limit, not the utilization JSON.
+		// Publish it before waiting on older writes to that JSON.
+		windowLimited := s.persistAnthropicWindowLimit(ctx, account, limit)
+		unlock := s.passiveWrites.exclusive(account.ID)
+		defer unlock()
 		// 429 也携带最新用量；在窗口限流分支提前返回前保留耗尽时的周额度。
 		s.samplePassiveUsageFromHeaders(ctx, account, headers)
-		// Fable may be rejected because the organization has no usage credits for
-		// this model. Anthropic reports that as 429, but it is a model entitlement
-		// failure rather than a shared account window exhaustion.
-		fableCreditsRequired := s.persistAnthropicFableCreditsRequired(ctx, account, headers, responseBody, firstRequestedModel(requestedModel))
+		fableCreditsRequired := isAnthropicFableCreditsRequired(responseBody, firstRequestedModel(requestedModel))
+		if fableCreditsRequired {
+			s.persistAnthropicFableCreditsRequired(ctx, account, headers)
+		}
 		// 7d_oi 是 Fable 模型专属的 7d 窗口：只标记模型级限流，账号对其他模型仍可调度。
 		fableLimited := s.persistAnthropicFableWindowLimit(ctx, account, headers)
-		if s.persistAnthropicExhaustedWindowLimit(ctx, account, headers) {
-			return false
-		}
-		if fableCreditsRequired || fableLimited {
+		if windowLimited || fableCreditsRequired || fableLimited {
 			return false
 		}
 	}
@@ -395,6 +409,9 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		if s.tryTempUnschedulable(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel)) {
 			return true
 		}
+	}
+	if weeklyFallback != nil && s.persistAnthropicWindowLimit(ctx, account, weeklyFallback) {
+		return false
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody))
@@ -1298,9 +1315,9 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	}
 
 	// 2. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
-	if result := calculateAnthropic429ResetTime(headers); result != nil {
+	if result := calculateAnthropic429ResetTime(headers, time.Now()); result != nil {
 		s.notifyAccountSchedulingBlocked(account, result.resetAt, "429")
-		if err := s.accountRepo.SetRateLimited(ctx, account.ID, result.resetAt); err != nil {
+		if err := s.set429RateLimit(ctx, account, result.resetAt); err != nil {
 			slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 			return
 		}
@@ -1369,19 +1386,16 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		return
 	}
 
-	// 解析Unix时间戳
-	ts, err := strconv.ParseInt(resetTimestamp, 10, 64)
-	if err != nil {
-		slog.Warn("rate_limit_reset_parse_failed", "reset_timestamp", resetTimestamp, "error", err)
+	resetAt, valid := parseAnthropicResetTimestamp(resetTimestamp, time.Now(), 8*24*time.Hour)
+	if !valid {
+		slog.Warn("rate_limit_reset_invalid", "account_id", account.ID)
 		s.apply429FallbackRateLimit(ctx, account, "reset_parse_failed")
 		return
 	}
 
-	resetAt := time.Unix(ts, 0)
-
 	// 标记限流状态
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.set429RateLimit(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 		return
 	}
@@ -1396,6 +1410,25 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
 }
 
+// Late 429s can come from another request or gateway instance. Enforce the
+// longer deadline in storage, including aggregate headers and fallback timers.
+func (s *RateLimitService) set429RateLimit(ctx context.Context, account *Account, resetAt time.Time) (err error) {
+	if account.Platform == PlatformAnthropic {
+		// A new rejection may carry only the aggregate reset. Track the write
+		// here so recovery cannot clear it while the repository is updating.
+		id := account.ID
+		s.beginAnthropicWindowWrite(id)
+		defer func() { s.finishAnthropicWindowWrite(id, resetAt, err) }()
+		if repo, ok := s.accountRepo.(accountRateLimitExtender); ok {
+			return repo.SetRateLimitedIfLater(ctx, id, resetAt)
+		}
+		if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+			return nil
+		}
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
@@ -1406,7 +1439,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	resetAt := time.Now().Add(cooldown)
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.set429RateLimit(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 	}
 }
@@ -1492,31 +1525,26 @@ type anthropicWindowLimit struct {
 }
 
 func selectAnthropicExhaustedWindow(headers http.Header, now time.Time) *anthropicWindowLimit {
-	reset5h, ok5hReset := parseAnthropicWindowReset(headers, "5h", now)
-	reset7d, ok7dReset := parseAnthropicWindowReset(headers, "7d", now)
+	reset5h, valid5h := parseAnthropicWindowReset(headers, "5h", now)
+	reset7d, valid7d := parseAnthropicWindowReset(headers, "7d", now)
 
-	exceeded5h := isAnthropic5hRejected(headers) || isAnthropicWindowExceeded(headers, "5h")
-	exceeded7d := isAnthropicWindowExceeded(headers, "7d")
-
-	if exceeded7d && ok7dReset {
-		return &anthropicWindowLimit{
-			window:  "7d",
-			resetAt: reset7d,
-			reason:  "anthropic_7d_window_exhausted",
-		}
+	// Match upstream precedence within one response. A weekly rejection
+	// alone cannot override a 5h reset or a confirmed 5h exhaustion.
+	weekExceeded := isAnthropicWindowExceeded(headers, "7d")
+	weekOnly := isAnthropicWindowRejected(headers, "7d") && !valid5h && !isAnthropicWindowExceeded(headers, "5h")
+	if valid7d && (weekExceeded || weekOnly) {
+		return &anthropicWindowLimit{window: "7d", resetAt: reset7d, reason: "anthropic_7d_window_exhausted"}
 	}
-	if exceeded5h && ok5hReset {
-		return &anthropicWindowLimit{
-			window:  "5h",
-			resetAt: reset5h,
-			reason:  "anthropic_5h_window_exhausted",
-		}
+	if valid5h && anthropicWindowExhausted(headers, "5h") {
+		return &anthropicWindowLimit{window: "5h", resetAt: reset5h, reason: "anthropic_5h_window_exhausted"}
 	}
+	// Only handle429 may fall back to an aggregate account reset, after
+	// model-specific limits and per-window deadlines have been considered.
 	return nil
 }
 
-func isAnthropic5hRejected(headers http.Header) bool {
-	return isAnthropicWindowRejected(headers, "5h")
+func anthropicWindowExhausted(headers http.Header, window string) bool {
+	return isAnthropicWindowRejected(headers, window) || isAnthropicWindowExceeded(headers, window)
 }
 
 func isAnthropicWindowRejected(headers http.Header, window string) bool {
@@ -1565,15 +1593,86 @@ func shouldPersistAnthropicWindowLimit(account *Account, limit *anthropicWindowL
 	return limit.resetAt.After(*account.RateLimitResetAt)
 }
 
-func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Context, account *Account, headers http.Header) bool {
-	if s == nil || s.accountRepo == nil || account == nil {
+type accountRateLimitExtender interface {
+	SetRateLimitedIfLater(context.Context, int64, time.Time) error
+}
+
+// Each publication is immutable. Recovery can remove the exact failed write
+// it observed without clearing a later 429, even for equal reset times.
+type anthropicWindowBlock struct {
+	pending     int
+	failedUntil time.Time
+}
+
+func (s *RateLimitService) anthropicWindowBlocked(account *Account) bool {
+	if s == nil || account == nil || account.Platform != PlatformAnthropic {
+		return false
+	}
+	value, ok := s.anthropicWindowBlocks.Load(account.ID)
+	if !ok {
+		return false
+	}
+	block := value.(*anthropicWindowBlock)
+	return block.pending > 0 || block.failedUntil.After(time.Now())
+}
+
+func (s *RateLimitService) beginAnthropicWindowWrite(id int64) {
+	for {
+		current, loaded := s.anthropicWindowBlocks.LoadOrStore(id, &anthropicWindowBlock{pending: 1})
+		if !loaded {
+			return
+		}
+		next := *current.(*anthropicWindowBlock)
+		next.pending++
+		if s.anthropicWindowBlocks.CompareAndSwap(id, current, &next) {
+			return
+		}
+	}
+}
+
+func (s *RateLimitService) finishAnthropicWindowWrite(id int64, until time.Time, err error) {
+	for {
+		current, _ := s.anthropicWindowBlocks.Load(id) // Pending entries cannot be cleared.
+		next := *current.(*anthropicWindowBlock)
+		next.pending--
+		if !until.Before(next.failedUntil) {
+			// A successful write covers any earlier failed deadline.
+			next.failedUntil = time.Time{}
+			if err != nil {
+				next.failedUntil = until
+			}
+		}
+		if next.pending == 0 && next.failedUntil.IsZero() {
+			if s.anthropicWindowBlocks.CompareAndDelete(id, current) {
+				return
+			}
+			continue
+		}
+		if s.anthropicWindowBlocks.CompareAndSwap(id, current, &next) {
+			if next.pending == 0 {
+				time.AfterFunc(time.Until(next.failedUntil), func() { s.anthropicWindowBlocks.CompareAndDelete(id, &next) })
+			}
+			return
+		}
+	}
+}
+
+// Only a completed, failed write may be cleared. A later 429 replaces the
+// captured pointer even if its deadline is identical to the previous one.
+func (s *RateLimitService) observeFailedAnthropicWindow(id int64) func() bool {
+	value, _ := s.anthropicWindowBlocks.Load(id)
+	block, _ := value.(*anthropicWindowBlock)
+	if block == nil || block.pending > 0 {
+		return nil
+	}
+	return func() bool { return s.anthropicWindowBlocks.CompareAndDelete(id, block) }
+}
+
+func (s *RateLimitService) persistAnthropicWindowLimit(ctx context.Context, account *Account, limit *anthropicWindowLimit) bool {
+	if s == nil || s.accountRepo == nil || account == nil || limit == nil {
 		return false
 	}
 	now := time.Now()
-	limit := selectAnthropicExhaustedWindow(headers, now)
-	if limit == nil {
-		return false
-	}
 	if !shouldPersistAnthropicWindowLimit(account, limit, now) {
 		slog.Info("anthropic_window_rate_limit_kept",
 			"account_id", account.ID,
@@ -1584,7 +1683,7 @@ func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Cont
 	}
 
 	s.notifyAccountSchedulingBlocked(account, limit.resetAt, limit.reason)
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, limit.resetAt); err != nil {
+	if err := s.set429RateLimit(ctx, account, limit.resetAt); err != nil {
 		slog.Warn("anthropic_window_rate_limit_set_failed",
 			"account_id", account.ID,
 			"window", limit.window,
@@ -1646,15 +1745,9 @@ func recoverAnthropicFableWindowLimit(ctx context.Context, repo AccountRepositor
 	return true
 }
 
-// persistAnthropicFableCreditsRequired handles Anthropic's credits_required
-// response for Fable. Although the upstream status is 429, this response only
-// says that the organization cannot use Fable; marking the whole account rate
-// limited would unnecessarily stop Sonnet, Opus, and Haiku scheduling.
-func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Context, account *Account, headers http.Header, responseBody []byte, requestedModel string) bool {
-	if s == nil || s.accountRepo == nil || account == nil {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responseBody, "error.details.error_code").String()), "credits_required") {
+func isAnthropicFableCreditsRequired(responseBody []byte, requestedModel string) bool {
+	code := gjson.GetBytes(responseBody, "error.details.error_code").String()
+	if !strings.EqualFold(strings.TrimSpace(code), "credits_required") {
 		return false
 	}
 
@@ -1662,17 +1755,20 @@ func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Cont
 	if model == "" {
 		model = strings.TrimSpace(requestedModel)
 	}
-	if !isAnthropicFableModel(model) {
-		return false
-	}
+	return isAnthropicFableModel(model)
+}
 
+func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Context, account *Account, headers http.Header) {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return
+	}
 	now := time.Now()
 	resetAt, ok := parseAnthropicResetTimestamp(headers.Get("anthropic-ratelimit-unified-reset"), now, 366*24*time.Hour)
 	if !ok {
 		cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 		if !enabled {
 			slog.Info("anthropic_fable_credits_required_cooldown_ignored", "account_id", account.ID)
-			return true
+			return
 		}
 		resetAt = now.Add(cooldown)
 	}
@@ -1683,16 +1779,13 @@ func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Cont
 			"scope", anthropicFableRateLimitKey,
 			"reset_at", resetAt,
 			"error", err)
-		// The response is still known to be Fable-specific. Do not widen a
-		// persistence failure into an account-level rate limit.
-		return true
+		return
 	}
 	slog.Info("anthropic_fable_credits_required_model_rate_limited",
 		"account_id", account.ID,
 		"scope", anthropicFableRateLimitKey,
 		"reset_at", resetAt,
 		"reset_in", time.Until(resetAt).Truncate(time.Second))
-	return true
 }
 
 // selectAnthropicFableWindowLimit parses the Anthropic 7d_oi per-model window
@@ -1706,7 +1799,7 @@ func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Cont
 // anthropic-ratelimit-unified-reset is used (it mirrors the binding claim's
 // reset when 7d_oi is the representative claim).
 func selectAnthropicFableWindowLimit(headers http.Header, now time.Time) *anthropicWindowLimit {
-	if !isAnthropicWindowRejected(headers, "7d_oi") && !isAnthropicWindowExceeded(headers, "7d_oi") {
+	if !anthropicWindowExhausted(headers, "7d_oi") {
 		return nil
 	}
 	resetAt, ok := parseAnthropicWindowReset(headers, "7d_oi", now)
@@ -1759,67 +1852,36 @@ func (s *RateLimitService) persistAnthropicFableWindowLimit(ctx context.Context,
 	return true
 }
 
-// calculateAnthropic429ResetTime parses Anthropic's per-window rate-limit headers
-// to determine which window (5h or 7d) actually triggered the 429.
-//
-// Headers used:
-//   - anthropic-ratelimit-unified-5h-utilization / anthropic-ratelimit-unified-5h-surpassed-threshold
-//   - anthropic-ratelimit-unified-5h-reset
-//   - anthropic-ratelimit-unified-7d-utilization / anthropic-ratelimit-unified-7d-surpassed-threshold
-//   - anthropic-ratelimit-unified-7d-reset
-//
-// Returns nil when the per-window headers are absent (caller should fall back to
-// the aggregated anthropic-ratelimit-unified-reset header).
-func calculateAnthropic429ResetTime(headers http.Header) *anthropic429Result {
-	reset5hStr := headers.Get("anthropic-ratelimit-unified-5h-reset")
-	reset7dStr := headers.Get("anthropic-ratelimit-unified-7d-reset")
-
-	if reset5hStr == "" && reset7dStr == "" {
+// Use the binding window's own deadline. If neither window is exhausted,
+// choose the earliest valid reset for an unclassified 429.
+func calculateAnthropic429ResetTime(headers http.Header, now time.Time) *anthropic429Result {
+	reset5h, valid5h := parseAnthropicWindowReset(headers, "5h", now)
+	reset7d, valid7d := parseAnthropicWindowReset(headers, "7d", now)
+	result := &anthropic429Result{}
+	if valid5h {
+		result.fiveHourReset = &reset5h
+	}
+	if limit := selectAnthropicExhaustedWindow(headers, now); limit != nil {
+		result.resetAt = limit.resetAt
+	} else if !valid5h && (!valid7d || anthropicWindowExhausted(headers, "5h")) {
 		return nil
-	}
-
-	var reset5h, reset7d *time.Time
-	if ts, err := strconv.ParseInt(reset5hStr, 10, 64); err == nil {
-		t := time.Unix(ts, 0)
-		reset5h = &t
-	}
-	if ts, err := strconv.ParseInt(reset7dStr, 10, 64); err == nil {
-		t := time.Unix(ts, 0)
-		reset7d = &t
-	}
-
-	is5hExceeded := isAnthropicWindowExceeded(headers, "5h")
-	is7dExceeded := isAnthropicWindowExceeded(headers, "7d")
-
-	slog.Info("anthropic_429_window_analysis",
-		"is_5h_exceeded", is5hExceeded,
-		"is_7d_exceeded", is7dExceeded,
-		"reset_5h", reset5hStr,
-		"reset_7d", reset7dStr,
-	)
-
-	// Select the correct reset time based on which window(s) are exceeded.
-	var chosen *time.Time
-	switch {
-	case is5hExceeded && is7dExceeded:
-		// Both exceeded → prefer 7d (longer cooldown), fall back to 5h
-		chosen = reset7d
-		if chosen == nil {
-			chosen = reset5h
+	} else if !valid7d && isAnthropicWindowExceeded(headers, "7d") {
+		// A weekly status alone does not displace the only valid reset (5h).
+		return nil
+	} else if !valid7d && isAnthropicWindowRejected(headers, "7d") && anthropicWindowExhausted(headers, "7d_oi") {
+		// When both weekly claims are rejected without a deadline, keep the
+		// short cooldown unless the reported weekly usage is below the limit.
+		usage, err := strconv.ParseFloat(headers.Get("anthropic-ratelimit-unified-7d-utilization"), 64)
+		if err != nil || !(usage >= 0 && usage < 1) {
+			return nil
 		}
-	case is5hExceeded:
-		chosen = reset5h
-	case is7dExceeded:
-		chosen = reset7d
-	default:
-		// Neither flag clearly exceeded — pick the sooner reset as best guess
-		chosen = pickSooner(reset5h, reset7d)
+		result.resetAt = reset5h
+	} else if valid5h && (!valid7d || reset5h.Before(reset7d)) {
+		result.resetAt = reset5h
+	} else {
+		result.resetAt = reset7d
 	}
-
-	if chosen == nil {
-		return nil
-	}
-	return &anthropic429Result{resetAt: *chosen, fiveHourReset: reset5h}
+	return result
 }
 
 // isAnthropicWindowExceeded checks whether a given Anthropic rate-limit window
@@ -1841,22 +1903,6 @@ func isAnthropicWindowExceeded(headers http.Header, window string) bool {
 	}
 
 	return false
-}
-
-// pickSooner returns whichever of the two time pointers is earlier.
-// If only one is non-nil, it is returned. If both are nil, returns nil.
-func pickSooner(a, b *time.Time) *time.Time {
-	switch {
-	case a != nil && b != nil:
-		if a.Before(*b) {
-			return a
-		}
-		return b
-	case a != nil:
-		return a
-	default:
-		return b
-	}
 }
 
 func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, account *Account, headers http.Header) {
@@ -2104,8 +2150,14 @@ func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
 func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Account, headers http.Header) {
 	status := headers.Get("anthropic-ratelimit-unified-5h-status")
 	if status == "" {
-		// Ultra 等账号可能仅返回周窗口；不能因缺少 5h 状态而丢弃真实的 7d 用量。
-		s.samplePassiveUsageFromHeaders(ctx, account, headers)
+		// Ultra 等账号可能仅返回周窗口。无采样数据的普通请求无需加锁。
+		updates, fableUtil := passiveUsageUpdates(headers)
+		if len(updates) > 0 {
+			unlock := s.passiveWrites.exclusive(account.ID)
+			defer unlock()
+			writePassiveUsage(ctx, s.accountRepo, account.ID, updates)
+			s.recoverPassiveFableUsage(ctx, account, headers, fableUtil)
+		}
 		return
 	}
 
@@ -2150,6 +2202,25 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 		slog.Info("account_session_window_initialized", "account_id", account.ID, "window_start", start, "window_end", end, "status", status)
 	}
 
+	// Stable successful responses do not need a redundant status update.
+	// Keep window transitions, recovery and rate-limit decisions synchronous.
+	if windowEnd == nil && !needInitWindow && status == "allowed" && account.SessionWindowStatus == status && !account.IsRateLimited() {
+		updates, fableUtil := passiveUsageUpdates(headers)
+		if len(updates) == 0 {
+			return
+		}
+		if s.canDeferUsageSample(account, headers, updates) {
+			s.passiveWrites.sample(s.accountRepo, account.ID, updates)
+			return
+		}
+		unlock := s.passiveWrites.exclusive(account.ID)
+		defer unlock()
+		writePassiveUsage(ctx, s.accountRepo, account.ID, updates)
+		s.recoverPassiveFableUsage(ctx, account, headers, fableUtil)
+		return
+	}
+	unlock := s.passiveWrites.exclusive(account.ID)
+	defer unlock()
 	// 5h 窗口重置时清除上个 5h 窗口的 utilization。周窗口有自己的重置时间，
 	// 只清除已经过期的周读数（见 rolloverPassiveUsageClears）。
 	if windowEnd != nil && needInitWindow {
@@ -2165,7 +2236,7 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 
 	// 如果状态为allowed且之前有限流，说明窗口已重置，清除限流状态
 	if status == "allowed" && account.IsRateLimited() {
-		if err := s.ClearRateLimit(ctx, account.ID); err != nil {
+		if err := s.clearObservedWindowLimit(ctx, account); err != nil {
 			slog.Warn("rate_limit_clear_failed", "account_id", account.ID, "error", err)
 		}
 	}
@@ -2204,6 +2275,45 @@ func rolloverPassiveUsageClears(extra map[string]any, now time.Time) map[string]
 // samplePassiveUsageFromHeaders 从 Anthropic 响应头收集 5h/7d/7d_oi 的
 // utilization 与 reset 被动采样数据，合并为一次 Extra 写入。无数据时不写。
 func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, account *Account, headers http.Header) {
+	updates, fableUtil := passiveUsageUpdates(headers)
+	if len(updates) > 0 {
+		writePassiveUsage(ctx, s.accountRepo, account.ID, updates)
+	}
+	s.recoverPassiveFableUsage(ctx, account, headers, fableUtil)
+}
+
+// Never put threshold decisions behind an asynchronous database write.
+// A cold settings cache falls back to the normal synchronous path.
+func (s *RateLimitService) canDeferUsageSample(account *Account, headers http.Header, updates map[string]any) bool {
+	for _, window := range []string{"5h", "7d", "7d_oi"} {
+		if anthropicWindowExhausted(headers, window) {
+			return false
+		}
+	}
+	if account.isRateLimitActiveForKey(anthropicFableRateLimitKey) {
+		return false
+	}
+	var thresholds map[string]int
+	if s.settingService != nil {
+		cached, _ := accountSchedulingThresholdsCache.Load().(*cachedAccountSchedulingThresholds)
+		if cached == nil || time.Now().UnixNano() >= cached.expiresAt {
+			return false
+		}
+		thresholds = cached.thresholds
+	}
+	threshold, ok := resolveEffectiveAccountSchedulingThreshold(account, thresholds, PlatformAnthropic)
+	if !ok {
+		threshold = 100
+	}
+	for _, key := range []string{"session_window_utilization", "passive_usage_7d_utilization", "passive_usage_7d_oi_utilization"} {
+		if utilizationAsPercent(updates[key]) >= float64(threshold) {
+			return false
+		}
+	}
+	return true
+}
+
+func passiveUsageUpdates(headers http.Header) (map[string]any, *float64) {
 	extraUpdates := make(map[string]any, 6)
 	// 5h utilization（0-1 小数），供 estimateSetupTokenUsage 使用
 	if utilStr := headers.Get("anthropic-ratelimit-unified-5h-utilization"); utilStr != "" {
@@ -2245,11 +2355,11 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 	}
 	if len(extraUpdates) > 0 {
 		extraUpdates["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
-			slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)
-		}
 	}
+	return extraUpdates, fableUtil
+}
 
+func (s *RateLimitService) recoverPassiveFableUsage(ctx context.Context, account *Account, headers http.Header, fableUtil *float64) {
 	// 上游已明确回报 7d_oi 用量回落到耗尽线以下（额度重置或窗口滚动）时，
 	// 撤销此前窗口耗尽写入的模型级限流，避免重置卡生效后仍被本地拦到原
 	// rate_limit_reset_at 才解封。窗口仍处于 rejected/exceeded 时不撤销。
@@ -2258,11 +2368,43 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 	}
 }
 
+// An older allowed response may finish its usage write after a new 429.
+// Clear only the account-limit generation that response actually observed.
+func (s *RateLimitService) clearObservedWindowLimit(ctx context.Context, account *Account) error {
+	if s.anthropicWindowBlocked(account) {
+		return nil
+	}
+	if repo, ok := s.accountRepo.(interface {
+		ClearAnthropicWindowIfObserved(context.Context, int64, *time.Time, time.Time) (bool, error)
+	}); ok && account.Platform == PlatformAnthropic && account.RateLimitResetAt != nil {
+		cleared, err := repo.ClearAnthropicWindowIfObserved(ctx, account.ID, account.RateLimitedAt, *account.RateLimitResetAt)
+		if err != nil || !cleared {
+			return err
+		}
+		return s.clearRateLimitState(ctx, account.ID)
+	}
+	return s.ClearRateLimit(ctx, account.ID)
+}
+
 // ClearRateLimit 清除账号的限流状态
 func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) error {
+	return s.clearRateLimit(ctx, accountID, s.observeFailedAnthropicWindow(accountID))
+}
+
+func (s *RateLimitService) clearRateLimit(ctx context.Context, accountID int64, clearFailedWindow func() bool) error {
 	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
 		return err
 	}
+	if err := s.clearRateLimitState(ctx, accountID); err != nil {
+		return err
+	}
+	if clearFailedWindow != nil {
+		AfterAccountCommit(ctx, func(context.Context) { clearFailedWindow() })
+	}
+	return nil
+}
+
+func (s *RateLimitService) clearRateLimitState(ctx context.Context, accountID int64) error {
 	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, accountID); err != nil {
 		return err
 	}
@@ -2294,6 +2436,7 @@ func (s *RateLimitService) ResetOpenAI403Counter(ctx context.Context, accountID 
 
 // RecoverAccountState 按需恢复账号的可恢复运行时状态。
 func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	clearFailedWindow := s.observeFailedAnthropicWindow(accountID)
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -2313,10 +2456,15 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 	}
 
 	if hasRecoverableRuntimeState(account) {
-		if err := s.ClearRateLimit(ctx, accountID); err != nil {
+		if err := s.clearRateLimit(ctx, accountID, clearFailedWindow); err != nil {
 			return nil, err
 		}
 		result.ClearedRateLimit = true
+	} else if clearFailedWindow != nil && clearFailedWindow() {
+		// The write failed before reaching storage. Recovery only needs to
+		// release the local scheduler, leaving other account state alone.
+		result.ClearedRateLimit = true
+		s.notifyAccountSchedulingBlockCleared(accountID)
 	}
 	if result.ClearedError || result.ClearedRateLimit {
 		s.ResetOpenAI403Counter(ctx, accountID)

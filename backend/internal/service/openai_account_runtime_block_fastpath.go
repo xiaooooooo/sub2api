@@ -393,6 +393,14 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *Account, un
 	}
 }
 
+// The admin service uses this gateway as its runtime blocker for all platforms.
+func (s *OpenAIGatewayService) observeFailedAnthropicWindow(accountID int64) func() bool {
+	if s == nil || s.rateLimitService == nil {
+		return nil
+	}
+	return s.rateLimitService.observeFailedAnthropicWindow(accountID)
+}
+
 func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	if s == nil || accountID <= 0 {
 		return

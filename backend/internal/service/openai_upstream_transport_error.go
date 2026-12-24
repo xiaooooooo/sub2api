@@ -89,9 +89,8 @@ func isClientCanceledTransportError(ctx context.Context, err error) bool {
 //     except when the client disconnected (see isClientCanceledTransportError);
 //  2. temporarily unschedules the account (DB + in-memory) for reachability
 //     failures and rejected proxy credentials, with a cooldown for each class;
-//  3. returns an error that is *UpstreamFailoverError (so the handler fails over
-//     to a healthy account) for all non-canceled errors, or a plain error for
-//     context.Canceled (client gone — no failover, no eviction).
+//  3. allows failover except on cancellation or a broken connection where
+//     the original generation may already have been accepted.
 //
 // It deliberately does NOT write to the response: the handler owns the response
 // (failover, or a protocol-correct error once failover is exhausted).
@@ -115,9 +114,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		Message:            safeErr,
 	})
 
-	// Client disconnected: do NOT fail over to another account and do NOT evict
-	// this one — the upstream never had a chance to exhibit a fault.
-	if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return err
 	}
 
@@ -125,6 +122,10 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	if s != nil {
 		scheduleOllamaCloudUsageActivity(s.deferredService, account)
 		scheduleOpenCodeGoUsageActivity(s.deferredService, account)
+	}
+
+	if upstreamDeliveryAmbiguous(err) {
+		return err
 	}
 
 	// 插件已把请求交给上游时，自动切换账号可能造成重复扣费或重复执行。

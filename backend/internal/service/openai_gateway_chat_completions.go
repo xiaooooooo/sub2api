@@ -924,6 +924,10 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	if !ok {
 		return err
 	}
+	if upstreamDeliveryAmbiguous(readErr.cause) {
+		s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "stream_read_error", nil, message)
+		return classifiedErr
+	}
 	payload, _ := json.Marshal(gin.H{
 		"error": gin.H{
 			"type":    "upstream_error",
@@ -965,7 +969,6 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	var usage OpenAIUsage
 	var firstTokenMs *int
-	firstChunk := true
 	clientDisconnected := false
 	clientOutputStarted := false
 	pendingSSE := make([]string, 0, 4)
@@ -1021,8 +1024,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	processDataLine := func(payload string) bool {
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-		if firstChunk {
-			firstChunk = false
+		if firstTokenMs == nil && openAIStreamDataStartsVisibleOutput(payload, "") {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
 		}

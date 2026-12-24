@@ -49,7 +49,7 @@ func TestReadRequestBodyChunksPreservesMaxBytesReader(t *testing.T) {
 }
 
 func BenchmarkReadLargeBody(b *testing.B) {
-	for _, size := range []int{512 << 10, 69 << 20} {
+	for _, size := range []int{512 << 10, 768 << 10, 1 << 20, 69 << 20} {
 		b.Run(fmt.Sprintf("bytes_%d", size), func(b *testing.B) {
 			body := bytes.Repeat([]byte{'x'}, size)
 			b.ReportAllocs()

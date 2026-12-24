@@ -1604,7 +1604,16 @@ func (s *adminServiceImpl) RefreshAccountCredentials(ctx context.Context, id int
 	return account, nil
 }
 
+type failedAnthropicWindowObserver interface {
+	observeFailedAnthropicWindow(accountID int64) func() bool
+}
+
 func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Account, error) {
+	// Capture before the first read so a new rejection during recovery survives.
+	var clearFailedWindow func() bool
+	if observer, ok := s.runtimeBlocker.(failedAnthropicWindowObserver); ok {
+		clearFailedWindow = observer.observeFailedAnthropicWindow(id)
+	}
 	current, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -1634,6 +1643,9 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
 		return nil, err
 	}
 	AfterAccountCommit(ctx, func(context.Context) {
+		if clearFailedWindow != nil {
+			clearFailedWindow()
+		}
 		if s.runtimeBlocker != nil {
 			s.runtimeBlocker.ClearAccountSchedulingBlock(id)
 		}

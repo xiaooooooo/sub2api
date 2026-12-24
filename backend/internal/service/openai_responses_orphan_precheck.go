@@ -28,7 +28,7 @@ func openAIResponsesInputMayNeedOrphanCleanup(body []byte) bool {
 
 	hasPreviousResponseID := false
 	inputSeen, previousResponseIDSeen := false, false
-	if !visitOpenAIResponsesOrphanPrecheckFields(body, func(key, value []byte) bool {
+	if !visitValidatedOpenAIObjectFields(body, func(key, value []byte) bool {
 		switch string(key) {
 		case `"input"`:
 			if inputSeen {
@@ -76,7 +76,7 @@ func openAIResponsesInputMayNeedOrphanCleanup(body []byte) bool {
 		}
 		if rawInput[start] == '{' {
 			typeSeen := false
-			if !visitOpenAIResponsesOrphanPrecheckFields(rawInput[start:i], func(key, value []byte) bool {
+			if !visitValidatedOpenAIObjectFields(rawInput[start:i], func(key, value []byte) bool {
 				if string(key) != `"type"` {
 					return true
 				}
@@ -102,11 +102,11 @@ func openAIResponsesInputMayNeedOrphanCleanup(body []byte) bool {
 	}
 }
 
-// visitOpenAIResponsesOrphanPrecheckFields visits an already-validated object
+// visitValidatedOpenAIObjectFields visits an already-validated object
 // without materializing unrelated strings (including large escaped content).
 // Escaped keys are deliberately left to the full decoder rather than decoded
 // into potentially request-sized temporary strings here.
-func visitOpenAIResponsesOrphanPrecheckFields(object []byte, visit func(key, value []byte) bool) bool {
+func visitValidatedOpenAIObjectFields(object []byte, visit func(key, value []byte) bool) bool {
 	i := skipOpenAIWSJSONSpace(object, 0) + 1
 	for {
 		i = skipOpenAIWSJSONSpace(object, i)
