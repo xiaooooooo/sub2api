@@ -530,14 +530,18 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 						finished = true
 						failed = true
 					}
-					if firstTokenMs == nil && geminiInteractionHasOutput(rawBytes) {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
+					if geminiInteractionHasOutput(rawBytes) {
+						recordGatewayFirstSSE(resp)
+						if firstTokenMs == nil {
+							ms := int(time.Since(startTime).Milliseconds())
+							firstTokenMs = &ms
+						}
 					}
 				}
 			}
 			_, _ = io.WriteString(c.Writer, line)
 			flusher.Flush()
+			recordGatewayFlush(resp)
 		}
 
 		if errors.Is(err, io.EOF) {

@@ -2234,6 +2234,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 	writeSSE(c.Writer, "message_start", messageStart)
 	flusher.Flush()
+	recordGatewayFlush(resp)
 
 	var firstTokenMs *int
 	var counters geminiUsageCounters
@@ -2353,7 +2354,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 						"thinking": delta,
 					},
 				})
+				recordGatewayFirstSSE(resp)
 				flusher.Flush()
+				recordGatewayFlush(resp)
 				continue
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
@@ -2411,14 +2414,19 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 						"text": delta,
 					},
 				})
+				recordGatewayFirstSSE(resp)
 				flusher.Flush()
+				recordGatewayFlush(resp)
 				continue
 			}
 
 			if fc, ok := part["functionCall"].(map[string]any); ok && fc != nil {
 				name, _ := fc["name"].(string)
+				if openToolIndex < 0 && strings.TrimSpace(name) == "" {
+					continue
+				}
 				if strings.TrimSpace(name) == "" {
-					name = "tool"
+					name = openToolName
 				}
 
 				// Close any open text block before tool_use.
@@ -2453,6 +2461,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}
+					recordGatewayFirstSSE(resp)
 					sawToolUse = true
 
 					writeSSE(c.Writer, "content_block_start", map[string]any{
@@ -2478,8 +2487,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 							"partial_json": delta,
 						},
 					})
+					recordGatewayFirstSSE(resp)
 				}
 				flusher.Flush()
+				recordGatewayFlush(resp)
 			}
 		}
 
@@ -2561,6 +2572,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		"type": "message_stop",
 	})
 	flusher.Flush()
+	recordGatewayFlush(resp)
 
 	return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
 }
@@ -2997,6 +3009,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 				if payload == "" || payload == "[DONE]" {
 					_, _ = io.WriteString(c.Writer, line)
 					flusher.Flush()
+					recordGatewayFlush(resp)
 				} else {
 					var rawToWrite string
 					rawToWrite = payload
@@ -3026,9 +3039,12 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 						finished = true
 					}
 
-					if firstTokenMs == nil && geminiDataHasOutput(rawBytes) {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
+					if geminiDataHasOutput(rawBytes) {
+						recordGatewayFirstSSE(resp)
+						if firstTokenMs == nil {
+							ms := int(time.Since(startTime).Milliseconds())
+							firstTokenMs = &ms
+						}
 					}
 
 					if isOAuth {
@@ -3039,6 +3055,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 						_, _ = io.WriteString(c.Writer, line)
 					}
 					flusher.Flush()
+					recordGatewayFlush(resp)
 				}
 			} else {
 				if !sawDataEvent {
@@ -3046,6 +3063,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 				}
 				_, _ = io.WriteString(c.Writer, line)
 				flusher.Flush()
+				recordGatewayFlush(resp)
 			}
 		}
 

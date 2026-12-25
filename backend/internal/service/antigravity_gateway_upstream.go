@@ -247,6 +247,7 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 
 	flusher, _ := c.Writer.(http.Flusher)
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity upstream")
+	cw.timingResp = resp
 
 	for {
 		select {
@@ -270,9 +271,12 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				upstreamResponseModelObserverFromContext(c).ObserveAnthropic([]byte(strings.TrimSpace(data)))
-				if firstTokenMs == nil && anthropicDataHasOutput(data) {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
+				if anthropicDataHasOutput(data) {
+					recordGatewayFirstSSE(resp)
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
 				}
 			}
 

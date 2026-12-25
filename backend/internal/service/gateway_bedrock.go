@@ -116,7 +116,14 @@ func (s *GatewayService) forwardBedrock(
 	}
 
 	// 执行上游请求（含重试）
-	resp, err := s.executeBedrockUpstream(ctx, c, account, bedrockBody, mappedModel, region, reqStream, signer, bedrockAPIKey, proxyURL)
+	var resp *http.Response
+	SuppressGatewayOutputTimingBodyCloseLog(ctx)
+	defer func() {
+		if resp != nil {
+			LogGatewayOutputTiming(resp, "bedrock")
+		}
+	}()
+	resp, err = s.executeBedrockUpstream(ctx, c, account, bedrockBody, mappedModel, region, reqStream, signer, bedrockAPIKey, proxyURL)
 	if err != nil {
 		return nil, err
 	}

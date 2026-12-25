@@ -98,9 +98,6 @@ func TraceGatewayUpstreamRequest(req *http.Request) *http.Request {
 		ctx = context.WithValue(ctx, gatewayOutputTimingKey{}, t)
 	}
 	now := time.Now().UnixNano()
-	if previous := t.lastAttemptStart.Load(); previous > 0 {
-		t.retryElapsedMs.Add(time.Duration(now - previous).Milliseconds())
-	}
 	t.lastAttemptStart.Store(now)
 	t.firstAttemptStart.CompareAndSwap(0, now)
 	t.attempts.Add(1)
@@ -140,6 +137,20 @@ func TraceGatewayUpstreamRequest(req *http.Request) *http.Request {
 		GotFirstResponseByte: func() { t.firstByteAt.Store(time.Now().UnixNano()) },
 	}
 	return req.WithContext(httptrace.WithClientTrace(ctx, trace))
+}
+
+// RecordGatewayFailedUpstreamAttempt adds the elapsed time for one failed
+// upstream dispatch. The attempt is cleared so a body close or retry path
+// cannot count it twice.
+func RecordGatewayFailedUpstreamAttempt(ctx context.Context) {
+	t := gatewayOutputTimingFromContext(ctx)
+	if t == nil {
+		return
+	}
+	startedAt := t.lastAttemptStart.Swap(0)
+	if startedAt > 0 {
+		t.retryElapsedMs.Add(gatewayTimingMillis(startedAt, time.Now().UnixNano()))
+	}
 }
 
 func recordGatewayFirstSSE(resp *http.Response) {
@@ -205,6 +216,13 @@ func LogGatewayOutputTimingContext(ctx context.Context, protocol string) {
 		"conn_reused", t.connReused.Load() == 1,
 		"upstream_ttft_ms", gatewayTimingMillis(t.wroteAt.Load(), first),
 		"flush_delay_ms", gatewayTimingMillis(t.firstSSEAt.Load(), t.flushedAt.Load()),
-		"retry_elapsed_ms", t.retryElapsedMs.Load(),
+		"retry_elapsed_ms", retryElapsedMillis(t),
 	)
+}
+
+func retryElapsedMillis(t *gatewayOutputTiming) int64 {
+	if t == nil || t.attempts.Load() < 2 {
+		return 0
+	}
+	return t.retryElapsedMs.Load()
 }

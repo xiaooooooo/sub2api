@@ -329,6 +329,8 @@ http {
             proxy_set_header Connection "";
             proxy_buffering off;
             proxy_cache off;
+            gzip off;
+            chunked_transfer_encoding on;
         }
     }
 }

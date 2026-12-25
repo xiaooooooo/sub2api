@@ -431,6 +431,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	// 重试循环
 	var resp *http.Response
+	SuppressGatewayOutputTimingBodyCloseLog(ctx)
 	defer func() {
 		if resp != nil {
 			LogGatewayOutputTiming(resp, "anthropic")

@@ -51,6 +51,7 @@ type antigravityClientWriter struct {
 	disconnected     bool
 	prefix           string // 日志前缀，标识来源方法
 	beforeFirstWrite func()
+	timingResp       *http.Response
 }
 
 func newAntigravityClientWriter(w gin.ResponseWriter, flusher http.Flusher, prefix string) *antigravityClientWriter {
@@ -68,6 +69,7 @@ func (cw *antigravityClientWriter) Write(p []byte) bool {
 		return false
 	}
 	cw.flusher.Flush()
+	recordGatewayFlush(cw.timingResp)
 	return true
 }
 
@@ -82,6 +84,7 @@ func (cw *antigravityClientWriter) Fprintf(format string, args ...any) bool {
 		return false
 	}
 	cw.flusher.Flush()
+	recordGatewayFlush(cw.timingResp)
 	return true
 }
 
@@ -222,6 +225,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	lastDataAt := time.Now()
 
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity gemini")
+	cw.timingResp = resp
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱
 	errorEventSent := false
@@ -232,6 +236,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 		errorEventSent = true
 		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: {\"error\":\"%s\"}\n\n", reason)
 		flusher.Flush()
+		recordGatewayFlush(resp)
 	}
 
 	var needsEventSeparator bool
@@ -297,9 +302,12 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 					}
 				}
 
-				if firstTokenMs == nil && geminiDataHasOutput([]byte(payload)) {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
+				if geminiDataHasOutput([]byte(payload)) {
+					recordGatewayFirstSSE(resp)
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
 				}
 
 				cw.Fprintf("data: %s\n\n", payload)
@@ -469,9 +477,12 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 			}
 
 			// 记录首 token 时间
-			if firstTokenMs == nil && geminiDataHasOutput(inner) {
-				ms := int(time.Since(startTime).Milliseconds())
-				firstTokenMs = &ms
+			if geminiDataHasOutput(inner) {
+				recordGatewayFirstSSE(resp)
+				if firstTokenMs == nil {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
 			}
 
 			last = parsed
@@ -1116,6 +1127,7 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	lastDataAt := time.Now()
 
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity claude")
+	cw.timingResp = resp
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱
 	errorEventSent := false
@@ -1126,6 +1138,7 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 		errorEventSent = true
 		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: {\"error\":\"%s\"}\n\n", reason)
 		flusher.Flush()
+		recordGatewayFlush(resp)
 	}
 
 	// finishUsage 是获取 processor 最终 usage 的辅助函数
@@ -1184,9 +1197,12 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 			// 处理 SSE 行，转换为 Claude 格式
 			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
 			if len(claudeEvents) > 0 {
-				if firstTokenMs == nil && anthropicSSEHasOutput(claudeEvents) {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
+				if anthropicSSEHasOutput(claudeEvents) {
+					recordGatewayFirstSSE(resp)
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
 				}
 				cw.Write(claudeEvents)
 			}

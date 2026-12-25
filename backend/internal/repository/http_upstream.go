@@ -43,13 +43,12 @@ const (
 	// directProxyKey: 无代理时的缓存键标识
 	directProxyKey = "direct"
 	// defaultMaxIdleConns: 默认最大空闲连接总数
-	// HTTP/2 场景下，单连接可多路复用，240 足以支撑高并发
-	defaultMaxIdleConns = 240
+	defaultMaxIdleConns = 5000
 	// defaultMaxIdleConnsPerHost: 默认每主机最大空闲连接数
-	defaultMaxIdleConnsPerHost = 120
+	defaultMaxIdleConnsPerHost = 500
 	// defaultMaxConnsPerHost: 默认每主机最大连接数（含活跃连接）
-	// 达到上限后新请求会等待，而非无限创建连接
-	defaultMaxConnsPerHost = 240
+	// 默认不限制每主机连接数，账号隔离模式仍会按账号并发配置收紧
+	defaultMaxConnsPerHost = 0
 	// defaultIdleConnTimeout: 默认空闲连接超时时间（90秒）
 	// 超时后连接会被关闭，释放系统资源（建议小于上游 LB 超时）
 	defaultIdleConnTimeout = 90 * time.Second
@@ -355,6 +354,7 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
 	resp, err := servertiming.Do(httpClientWithUpstreamFallbacks(client), req.WithContext(ctx))
 	if err != nil {
+		service.RecordGatewayFailedUpstreamAttempt(req.Context())
 		cancel()
 		return resp, err
 	}
@@ -367,6 +367,7 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 		ReadCloser: &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel},
 		ctx:        req.Context(),
 		protocol:   protocol,
+		failed:     resp.StatusCode >= http.StatusBadRequest,
 	}
 	return resp, nil
 }

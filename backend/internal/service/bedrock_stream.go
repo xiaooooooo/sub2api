@@ -119,6 +119,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 			if !ok {
 				if !clientDisconnected {
 					flusher.Flush()
+					recordGatewayFlush(resp)
 				}
 				UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
@@ -153,9 +154,12 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 				continue
 			}
 
-			if firstTokenMs == nil && anthropicDataHasOutput(string(sseData)) {
-				ms := int(time.Since(startTime).Milliseconds())
-				firstTokenMs = &ms
+			if anthropicDataHasOutput(string(sseData)) {
+				recordGatewayFirstSSE(resp)
+				if firstTokenMs == nil {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
 			}
 
 			// 转换 Bedrock 特有的 amazon-bedrock-invocationMetrics 为标准 Anthropic usage 格式
@@ -182,6 +186,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 					logger.LegacyPrintf("service.gateway", "[Bedrock] Client disconnected during streaming, continue draining for usage: account=%d", account.ID)
 				} else {
 					flusher.Flush()
+					recordGatewayFlush(resp)
 				}
 			}
 

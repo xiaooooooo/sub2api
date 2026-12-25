@@ -785,10 +785,12 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 					stream.markClientDisconnected()
 					return
 				}
+				recordGatewayFirstSSE(resp)
 			}
 		}
 		if len(events) > 0 {
 			c.Writer.Flush()
+			recordGatewayFlush(resp)
 		}
 	}
 
@@ -811,6 +813,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				fmt.Fprint(c.Writer, out) //nolint:errcheck
 			}
 			c.Writer.Flush()
+			recordGatewayFlush(resp)
 		}
 		return resultWithUsage(), nil
 	}

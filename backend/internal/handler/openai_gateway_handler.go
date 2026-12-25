@@ -428,6 +428,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 局部兜底：确保该 handler 内部任何 panic 都不会击穿到进程级。
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
+	requestCtx := service.BeginGatewayOutputTiming(c.Request.Context())
+	c.Request = c.Request.WithContext(requestCtx)
+
 	compactStartedAt := time.Now()
 	defer h.logOpenAIRemoteCompactOutcome(c, compactStartedAt)
 	setOpenAIClientTransportHTTP(c)
@@ -1484,6 +1487,8 @@ func (h *OpenAIGatewayHandler) logOpenAIRemoteCompactOutcome(c *gin.Context, sta
 func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	streamStarted := false
 	defer h.recoverAnthropicMessagesPanic(c, &streamStarted)
+	requestCtx := service.BeginGatewayOutputTiming(c.Request.Context())
+	c.Request = c.Request.WithContext(requestCtx)
 
 	requestStart := time.Now()
 

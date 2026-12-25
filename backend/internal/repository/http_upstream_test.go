@@ -51,6 +51,15 @@ func TestHTTPUpstreamDoCanDisableRedirectsPerRequest(t *testing.T) {
 	require.Zero(t, redirectedCalls.Load())
 }
 
+func TestDefaultPoolSettingsUseHighConcurrencyTTFTDefaults(t *testing.T) {
+	settings := defaultPoolSettings(nil)
+
+	require.Equal(t, 5000, settings.maxIdleConns)
+	require.Equal(t, 500, settings.maxIdleConnsPerHost)
+	require.Zero(t, settings.maxConnsPerHost)
+	require.Equal(t, 90*time.Second, settings.idleConnTimeout)
+}
+
 func TestHTTPUpstreamDoWithTLSPlainHTTPUsesConfiguredHTTPProxy(t *testing.T) {
 	var upstreamCalls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

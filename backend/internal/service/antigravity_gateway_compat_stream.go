@@ -112,6 +112,7 @@ type antigravityCompatStreamSession struct {
 	processor                   *antigravity.StreamingProcessor
 	adapter                     antigravityCompatStreamAdapter
 	writer                      *antigravityClientWriter
+	timingResp                  *http.Response
 	usage                       *ClaudeUsage
 	pendingEvents               []apicompat.AnthropicStreamEvent
 	firstTokenMs                *int
@@ -235,9 +236,12 @@ func (s *antigravityCompatStreamSession) consumeClaudeData(eventType, payload st
 }
 
 func (s *antigravityCompatStreamSession) emitOrBuffer(event apicompat.AnthropicStreamEvent) {
-	if s.firstTokenMs == nil && anthropicEventHasOutput(&event) {
-		ms := int(time.Since(s.startTime).Milliseconds())
-		s.firstTokenMs = &ms
+	if anthropicEventHasOutput(&event) {
+		recordGatewayFirstSSE(s.timingResp)
+		if s.firstTokenMs == nil {
+			ms := int(time.Since(s.startTime).Milliseconds())
+			s.firstTokenMs = &ms
+		}
 	}
 	if s.meaningfulData {
 		s.adapter.Emit(&event, s.writer)
@@ -348,6 +352,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 	}
 
 	writer := newAntigravityClientWriter(c.Writer, flusher, prefix)
+	writer.timingResp = resp
 	writer.beforeFirstWrite = func() {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache, no-transform")
@@ -356,6 +361,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 		c.Status(http.StatusOK)
 	}
 	session := newAntigravityCompatStreamSession(originalModel, startTime, adapter, writer)
+	session.timingResp = resp
 	session.c = c
 	session.preContentKeepaliveSent = IsResponseCommitted(c) && c.Writer.Written()
 	session.preContentKeepaliveInterval = interval

@@ -536,6 +536,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if _, err := fmt.Fprint(c.Writer, out); err != nil {
 			return true // client disconnected
 		}
+		recordGatewayFirstSSE(resp)
 		return false
 	}
 
@@ -588,6 +589,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			}
 		}
 		c.Writer.Flush()
+		recordGatewayFlush(resp)
 	}
 
 	for {
@@ -665,6 +667,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	// Write [DONE] marker
 	fmt.Fprint(c.Writer, "data: [DONE]\n\n") //nolint:errcheck
 	c.Writer.Flush()
+	recordGatewayFlush(resp)
 
 	return resultWithUsage(), nil
 }

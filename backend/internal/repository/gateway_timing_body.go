@@ -15,12 +15,16 @@ type gatewayTimingBody struct {
 	io.ReadCloser
 	ctx      context.Context
 	protocol string
+	failed   bool
 	once     sync.Once
 }
 
 func (b *gatewayTimingBody) Close() error {
 	err := b.ReadCloser.Close()
 	b.once.Do(func() {
+		if b.failed {
+			service.RecordGatewayFailedUpstreamAttempt(b.ctx)
+		}
 		if service.ShouldLogGatewayOutputTimingOnBodyClose(b.ctx) {
 			service.LogGatewayOutputTimingContext(b.ctx, b.protocol)
 		}

@@ -654,6 +654,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			}
 		}
 		flusher.Flush()
+		recordGatewayFlush(resp)
 		return false
 	}
 
@@ -727,9 +728,12 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
-						if firstTokenMs == nil && geminiDataHasOutput(rawBytes) {
-							ms := int(time.Since(startTime).Milliseconds())
-							firstTokenMs = &ms
+						if geminiDataHasOutput(rawBytes) {
+							recordGatewayFirstSSE(resp)
+							if firstTokenMs == nil {
+								ms := int(time.Since(startTime).Milliseconds())
+								firstTokenMs = &ms
+							}
 						}
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
@@ -941,6 +945,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		}
 		_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
 		flusher.Flush()
+		recordGatewayFlush(resp)
 	} else if opts.storeResponseState && !stateSaved && !clientDisconnect && finalResponse != nil {
 		s.saveGeminiResponsesState(ctx, c, finalResponse.ID, opts.resolvedInputItems, finalResponse.Output)
 	}

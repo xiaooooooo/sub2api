@@ -1874,6 +1874,43 @@ func TestAntigravityClientWriter(t *testing.T) {
 		require.Contains(t, rec.Body.String(), "hello")
 	})
 
+	t.Run("successful flush records gateway timing", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		flusher, _ := c.Writer.(http.Flusher)
+		ctx := BeginGatewayOutputTiming(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil).WithContext(ctx)
+		resp := &http.Response{Request: req}
+		cw := newAntigravityClientWriter(c.Writer, flusher, "test")
+		cw.timingResp = resp
+
+		recordGatewayFirstSSE(resp)
+		require.True(t, cw.Write([]byte("data: hello\n\n")))
+
+		timing := gatewayOutputTimingFromContext(ctx)
+		require.NotZero(t, timing.firstSSEAt.Load())
+		require.NotZero(t, timing.flushedAt.Load())
+	})
+
+	t.Run("keepalive flush does not record gateway timing", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		flusher, _ := c.Writer.(http.Flusher)
+		ctx := BeginGatewayOutputTiming(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil).WithContext(ctx)
+		resp := &http.Response{Request: req}
+		cw := newAntigravityClientWriter(c.Writer, flusher, "test")
+		cw.timingResp = resp
+
+		require.True(t, cw.Write([]byte(": keepalive\n\n")))
+
+		timing := gatewayOutputTimingFromContext(ctx)
+		require.Zero(t, timing.firstSSEAt.Load())
+		require.Zero(t, timing.flushedAt.Load())
+	})
+
 	t.Run("write failure marks disconnected", func(t *testing.T) {
 		gin.SetMode(gin.TestMode)
 		rec := httptest.NewRecorder()
