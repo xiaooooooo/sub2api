@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-custom.*'
   workflow_dispatch:
     inputs:
       tag:
@@ -39,6 +40,7 @@ env:
 
 jobs:
   prepare:
+    if: github.event_name != 'workflow_dispatch' || inputs.dry_run || !contains(inputs.tag, '-custom.')
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.plan.outputs.sha }}

@@ -9,19 +9,61 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: custom-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: custom-image-main
+  queue: max
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve custom version
+        id: meta
+        run: |
+          set -euo pipefail
+          # Read the base directly. resolve-version.sh returns our own tag on a rerun.
+          base="$(tr -d '\r\n' < backend/cmd/server/VERSION)"
+          if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Expected X.Y.Z in backend/cmd/server/VERSION'
+            exit 1
+          fi
+          prefix="v${base}-custom."
+          tags=$(git tag --list "${prefix}*" --sort=-version:refname \
+            --format='%(refname:short) %(objectname) %(*objectname)')
+          next=1
+          tag=''
+          digest=''
+          while read -r candidate object peeled; do
+            number=${candidate#"$prefix"}
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || continue
+            if [[ "$next" == 1 ]]; then next=$((number + 1)); fi
+            if [[ "${peeled:-$object}" == "$GITHUB_SHA" ]]; then
+              tag=$candidate
+              digest=$(git tag --list "$tag" --format='%(contents:subject)')
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::$tag already exists without a valid image digest"
+                exit 1
+              fi
+              break
+            fi
+          done <<< "$tags"
+          tag=${tag:-$prefix$next}
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sub2api"
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "digest=$digest"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -33,28 +75,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve build metadata
-        id: meta
-        run: |
-          set -euo pipefail
-          short_sha="${GITHUB_SHA::7}"
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sub2api"
-          version="$(sh backend/scripts/resolve-version.sh)"
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}-custom.${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push image
+      - name: Build and push image by digest
+        id: build
+        if: steps.meta.outputs.digest == ''
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.image }}:latest
-            ${{ steps.meta.outputs.image }}:provider-${{ steps.meta.outputs.short_sha }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             COMMIT=${{ github.sha }}
@@ -62,3 +91,46 @@ jobs:
             BUILD_TYPE=source
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Publish versioned image and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SAVED_DIGEST: ${{ steps.meta.outputs.digest }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          digest=${SAVED_DIGEST:-$BUILD_DIGEST}
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ -z "$SAVED_DIGEST" ]]; then
+            # Reserve the number only after a successful build. Never force a tag.
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$TAG" "$GITHUB_SHA" -m "$digest"
+            git push origin "refs/tags/$TAG"
+          fi
+
+          versioned="$IMAGE:${TAG#v}"
+          tags=(-t "$versioned" -t "$IMAGE:provider-${GITHUB_SHA::7}")
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          latest=false
+          if [[ "$main" == "$GITHUB_SHA" ]]; then
+            tags+=(-t "$IMAGE:latest")
+            latest=true
+          fi
+          docker buildx imagetools create --prefer-index=false "${tags[@]}" "$IMAGE@$digest"
+
+          if ! gh release view "$TAG" >/dev/null; then
+            notes="$RUNNER_TEMP/custom-release.md"
+            previous=$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*-custom.[0-9]*' "$GITHUB_SHA^" 2>/dev/null || true)
+            # Keep the first release concise even when the fork has years of history.
+            history=(-1 "$GITHUB_SHA")
+            if [[ -n "$previous" ]]; then history=("$previous..$GITHUB_SHA"); fi
+            {
+              echo "Docker: $versioned"
+              echo
+              echo '### 更新记录'
+              git log --first-parent --format='- %s (%h)' "${history[@]}"
+            } > "$notes"
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$notes" --latest="$latest"
+          fi
