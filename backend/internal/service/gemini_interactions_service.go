@@ -455,7 +455,7 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 	}
 
 	c.Status(resp.StatusCode)
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 

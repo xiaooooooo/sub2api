@@ -766,7 +766,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 	// 设置SSE响应头
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 
@@ -779,6 +779,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
+	}
+	flushOutput := func() {
+		flusher.Flush()
+	}
+	flushOutputAfterWrite := func() {
+		flusher.Flush()
+		recordGatewayFlush(resp)
 	}
 
 	usage := &ClaudeUsage{}
@@ -898,7 +905,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
-		flusher.Flush()
+		flushOutput()
 	}
 
 	needModelReplace := originalModel != mappedModel
@@ -1107,11 +1114,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if clientDisconnected || !c.Writer.Written() || toolNameRestorer == nil {
 			return
 		}
+		wrote := false
 		for _, rest := range toolNameRestorer.flush() {
 			block := "event: content_block_delta\ndata: " + string(rest) + "\n\n"
-			_, _ = io.WriteString(w, reverseToolNamesIfPresentString(c, block))
+			if _, werr := io.WriteString(w, reverseToolNamesIfPresentString(c, block)); werr == nil {
+				wrote = true
+			}
 		}
-		flusher.Flush()
+		if wrote {
+			flushOutputAfterWrite()
+		} else {
+			flushOutput()
+		}
 	}
 
 	markDisconnected := func() {
@@ -1130,7 +1144,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			markDisconnected()
 			return
 		}
-		flusher.Flush()
+		flushOutputAfterWrite()
 		lastDataAt = time.Now()
 		resetKeepaliveTimer()
 	}
@@ -1152,7 +1166,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			markDisconnected()
 			return
 		}
-		flusher.Flush()
+		flushOutputAfterWrite()
 		lastDataAt = time.Now()
 		resetKeepaliveTimer()
 	}
@@ -1238,9 +1252,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
 				if data != "" {
-					if firstTokenMs == nil && anthropicDataHasOutput(data) {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
+					if anthropicDataHasOutput(data) {
+						recordGatewayFirstSSE(resp)
+						if firstTokenMs == nil {
+							ms := int(time.Since(startTime).Milliseconds())
+							firstTokenMs = &ms
+						}
 					}
 					if usagePatch != nil {
 						mergeSSEUsagePatch(usage, usagePatch)
@@ -1325,7 +1342,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
 				continue
 			}
-			flusher.Flush()
+			flushOutput()
 			lastDataAt = time.Now()
 			resetKeepaliveTimer()
 		}

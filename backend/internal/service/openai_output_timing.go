@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"hash/maphash"
 	"net"
@@ -30,19 +31,23 @@ const (
 
 // Trace callbacks can outlive RoundTrip. Each attempt gets a fresh trace.
 type openAIOutputTiming struct {
-	getConn                            atomic.Pointer[time.Time]
-	acquisitions                       atomic.Int32
-	firstDispatch, dispatch, headersAt time.Time
-	conn                               atomic.Pointer[openAIConnSample]
-	requestBytes                       int64
-	status                             int
-	protocol, model                    string
-	usage                              *OpenAIUsage
-	shard                              atomic.Int32
-	visibleAt, flushedAt               time.Time
-	firstTokenMs                       *int
-	events                             openAIStreamEvents
-	cacheProbeActive, cacheKeyRejected bool
+	getConn                               atomic.Pointer[time.Time]
+	acquisitions                          atomic.Int32
+	attempts                              atomic.Int32
+	dnsStart, tcpStart, tlsStart          atomic.Pointer[time.Time]
+	dnsMs, tcpMs, tlsMs                   atomic.Int64
+	dnsObserved, tcpObserved, tlsObserved atomic.Bool
+	firstDispatch, dispatch, headersAt    time.Time
+	conn                                  atomic.Pointer[openAIConnSample]
+	requestBytes                          int64
+	status                                int
+	protocol, model                       string
+	usage                                 *OpenAIUsage
+	shard                                 atomic.Int32
+	visibleAt, flushedAt                  time.Time
+	firstTokenMs                          *int
+	events                                openAIStreamEvents
+	cacheProbeActive, cacheKeyRejected    bool
 }
 
 // These timestamps describe observed SSE events, not model compute time.
@@ -218,14 +223,46 @@ func traceOpenAIOutput(req *http.Request, prior *openAIOutputTiming) (*http.Requ
 	t := &openAIOutputTiming{requestBytes: req.ContentLength, dispatch: time.Now()}
 	t.firstDispatch = t.dispatch
 	if prior != nil {
+		t.attempts.Store(prior.attempts.Load())
 		t.firstDispatch = prior.firstDispatch
 		t.cacheKeyRejected = prior.cacheKeyRejected
 	}
+	t.attempts.Add(1)
 	trace := &httptrace.ClientTrace{
 		GetConn: func(_ string) {
 			now := time.Now()
 			t.getConn.Store(&now)
 			t.acquisitions.Add(1)
+		},
+		DNSStart: func(httptrace.DNSStartInfo) {
+			now := time.Now()
+			t.dnsStart.Store(&now)
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			if started := t.dnsStart.Load(); started != nil {
+				t.dnsMs.Store(time.Since(*started).Milliseconds())
+				t.dnsObserved.Store(true)
+			}
+		},
+		ConnectStart: func(_, _ string) {
+			now := time.Now()
+			t.tcpStart.Store(&now)
+		},
+		ConnectDone: func(_, _ string, _ error) {
+			if started := t.tcpStart.Load(); started != nil {
+				t.tcpMs.Store(time.Since(*started).Milliseconds())
+				t.tcpObserved.Store(true)
+			}
+		},
+		TLSHandshakeStart: func() {
+			now := time.Now()
+			t.tlsStart.Store(&now)
+		},
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			if started := t.tlsStart.Load(); started != nil {
+				t.tlsMs.Store(time.Since(*started).Milliseconds())
+				t.tlsObserved.Store(true)
+			}
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			t.conn.Store(newOpenAIConnSample(info))
@@ -329,6 +366,14 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	if t == nil {
 		return
 	}
+	retryCount := t.attempts.Load() - 1
+	if retryCount < 0 {
+		retryCount = 0
+	}
+	retryElapsedMs := t.dispatch.Sub(t.firstDispatch).Milliseconds()
+	if retryElapsedMs < 0 {
+		retryElapsedMs = 0
+	}
 	fields := []zap.Field{
 		zap.Int64("account_id", accountID), zap.Bool("passthrough", passthrough),
 		zap.Bool("relay_cache_key_injected", c.GetBool(openAIRelayCacheKeyInjected)),
@@ -346,7 +391,10 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		zap.Int64("selection_ms", c.GetInt64(OpenAISelectionMsKey)),
 		zap.Int64("account_slot_ms", c.GetInt64(OpenAIAccountSlotMsKey)),
 		zap.Int64("prepare_ms", t.firstDispatch.Sub(start).Milliseconds()),
+		zap.Int64("pre_relay_ms", t.firstDispatch.Sub(start).Milliseconds()),
 		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
+		zap.Int32("retry_count", retryCount),
+		zap.Int64("retry_elapsed_ms", retryElapsedMs),
 	}
 	if len(t.model) > 0 && len(t.model) <= 128 {
 		fields = append(fields, zap.String("upstream_model", t.model))
@@ -376,6 +424,16 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	interval("headers_to_reasoning_ms", t.headersAt, t.events.reasoning)
 	interval("headers_to_tool_ms", t.headersAt, t.events.tool)
 	interval("headers_to_text_ms", t.headersAt, t.events.text)
+	interval("flush_delay_ms", t.events.first, t.flushedAt)
+	if t.dnsObserved.Load() {
+		fields = append(fields, zap.Int64("dns_ms", t.dnsMs.Load()))
+	}
+	if t.tcpObserved.Load() {
+		fields = append(fields, zap.Int64("tcp_ms", t.tcpMs.Load()))
+	}
+	if t.tlsObserved.Load() {
+		fields = append(fields, zap.Int64("tls_ms", t.tlsMs.Load()))
+	}
 	if sample := t.conn.Load(); sample != nil {
 		fields = append(fields, zap.Bool("connection_reused", sample.reused))
 		if sample.id != "" {
@@ -393,6 +451,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 			fields = append(fields, zap.Bool("slow_write", written.Sub(sample.acquired) >= time.Second))
 			if first := sample.firstByte.Load(); first != nil {
 				interval("written_to_first_byte_ms", *written, *first)
+				if !first.Before(*written) {
+					fields = append(fields, zap.Int64("upstream_ttft_ms", first.Sub(*written).Milliseconds()))
+				}
 			}
 		}
 	}

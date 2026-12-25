@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +54,73 @@ func TestGatewayService_StreamingReusesScannerBufferAndStillParsesUsage(t *testi
 	require.NotNil(t, result.usage)
 	require.Equal(t, 3, result.usage.InputTokens)
 	require.Equal(t, 7, result.usage.OutputTokens)
+}
+
+func TestGatewayService_StreamingTimingStartsAtSemanticOutputAndFlush(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := newStreamingResponseTestGatewayService()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	ctx := BeginGatewayOutputTiming(c.Request.Context())
+	c.Request = c.Request.WithContext(ctx)
+
+	body := strings.Join([]string{
+		`data: {"type":"ping"}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+		`data: {"type":"message_stop"}`,
+		`data: [DONE]`,
+		"",
+	}, "\n\n")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    c.Request,
+	}
+
+	_, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+	require.NoError(t, err)
+
+	timing := gatewayOutputTimingFromContext(ctx)
+	require.NotNil(t, timing)
+	firstOutputAt := timing.firstSSEAt.Load()
+	firstFlushAt := timing.flushedAt.Load()
+	require.Greater(t, firstOutputAt, int64(0))
+	require.GreaterOrEqual(t, firstFlushAt, firstOutputAt)
+	require.Contains(t, rec.Body.String(), "hello")
+}
+
+func TestGatewayOutputTimingBodyCloseLogCanBeDeferredByRetryingCaller(t *testing.T) {
+	ctx := BeginGatewayOutputTiming(context.Background())
+	require.True(t, ShouldLogGatewayOutputTimingOnBodyClose(ctx))
+
+	SuppressGatewayOutputTimingBodyCloseLog(ctx)
+	require.False(t, ShouldLogGatewayOutputTimingOnBodyClose(ctx))
+}
+
+func TestGatewayService_StreamingPingDoesNotStartSemanticOutputTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := newStreamingResponseTestGatewayService()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	ctx := BeginGatewayOutputTiming(c.Request.Context())
+	c.Request = c.Request.WithContext(ctx)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"ping\"}\n\ndata: [DONE]\n\n")),
+		Request:    c.Request,
+	}
+
+	_, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+	require.NoError(t, err)
+
+	timing := gatewayOutputTimingFromContext(ctx)
+	require.NotNil(t, timing)
+	require.Zero(t, timing.firstSSEAt.Load())
+	require.Zero(t, timing.flushedAt.Load())
 }
 
 func TestGatewayService_StreamingKeepaliveUsesIdleTimer(t *testing.T) {

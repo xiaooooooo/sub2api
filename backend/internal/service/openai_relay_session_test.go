@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -386,6 +387,12 @@ func TestOpenAIOutputTimingTrace(t *testing.T) {
 	start := time.Now()
 	req, timing := traceOpenAIOutput(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), nil)
 	trace := httptrace.ContextClientTrace(req.Context())
+	trace.DNSStart(httptrace.DNSStartInfo{Host: "example.com"})
+	trace.DNSDone(httptrace.DNSDoneInfo{})
+	trace.ConnectStart("tcp", "example.com:443")
+	trace.ConnectDone("tcp", "example.com:443", nil)
+	trace.TLSHandshakeStart()
+	trace.TLSHandshakeDone(tls.ConnectionState{}, nil)
 	trace.GetConn("example.com:443")
 	trace.GotConn(httptrace.GotConnInfo{Reused: true})
 	trace.WroteRequest(httptrace.WroteRequestInfo{})
@@ -402,8 +409,12 @@ func TestOpenAIOutputTimingTrace(t *testing.T) {
 	require.Equal(t, true, fields["connection_reused"])
 	require.Contains(t, fields, "pre_connection_ms")
 	require.Contains(t, fields, "connection_ms")
+	require.Contains(t, fields, "dns_ms")
+	require.Contains(t, fields, "tcp_ms")
+	require.Contains(t, fields, "tls_ms")
 	require.Contains(t, fields, "write_request_ms")
 	require.Contains(t, fields, "written_to_first_byte_ms")
+	require.Contains(t, fields, "upstream_ttft_ms")
 }
 
 func TestOpenAIOutputTimingAdminUsage(t *testing.T) {

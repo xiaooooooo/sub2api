@@ -168,6 +168,129 @@ Kubernetes, use a PostgreSQL readiness probe and retain the Sub2API startup
 retry behavior; configure the application liveness probe separately so a
 database recovery period is not treated as a permanent process failure.
 
+### Host Network and Reverse Proxy Tuning
+
+These settings are optional host-level tuning for high-concurrency streaming
+traffic. Apply them on the Linux host that terminates client connections.
+They are not required inside the Sub2API container.
+The repository's default reverse-proxy example is Caddy. Use the Nginx section
+only when Nginx is the HTTPS frontend for your deployment.
+
+#### Enable TCP BBR
+
+Check the active congestion-control algorithm first:
+
+```bash
+sysctl net.ipv4.tcp_congestion_control
+sysctl net.core.default_qdisc
+```
+
+On kernels that provide BBR, enable it persistently with:
+
+```bash
+sudo tee /etc/sysctl.d/99-sub2api-network.conf >/dev/null <<'EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+sudo sysctl --system
+sysctl net.ipv4.tcp_congestion_control
+```
+
+The final command should report `bbr`. If the host kernel does not expose BBR,
+keep the existing congestion-control algorithm and update the kernel through
+the operating system's normal maintenance process.
+
+#### Raise the file-descriptor limit
+
+The interactive shell limit is temporary. For a systemd installation, set the
+service limit so it survives restarts:
+
+```bash
+ulimit -n 262144
+ulimit -n
+
+sudo mkdir -p /etc/systemd/system/sub2api.service.d
+sudo tee /etc/systemd/system/sub2api.service.d/limits.conf >/dev/null <<'EOF'
+[Service]
+LimitNOFILE=262144
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart sub2api
+sudo systemctl show sub2api --property=LimitNOFILE
+```
+
+For a Docker Compose deployment, confirm the container limit with
+`docker compose exec sub2api sh -c 'ulimit -n'`. The repository Compose
+template already defines a `nofile` limit for `sub2api`. To raise it to
+`262144`, add this to the deployment override file:
+
+```yaml
+services:
+  sub2api:
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+```
+
+Inspect the merged configuration, then recreate only the application service:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.custom.yml config | grep -A4 -n 'ulimits:'
+bash /opt/sub2api/update.sh
+docker compose exec sub2api sh -c 'ulimit -n'
+```
+
+For a systemd installation that runs the binary directly, use the
+`LimitNOFILE` drop-in above and restart that systemd service according to its
+unit name.
+
+#### Nginx client HTTP/2 and Keep-Alive
+
+When Nginx is the HTTPS frontend, enable HTTP/2 on the TLS listener. Nginx
+1.25.1 and newer use `http2 on`; older versions use the `listen ... http2`
+form shown in the comment below.
+
+```nginx
+http {
+    underscores_in_headers on;
+
+    server {
+        listen 443 ssl;
+        http2 on;
+        # Older Nginx releases: listen 443 ssl http2;
+
+        keepalive_timeout 65s;
+        keepalive_requests 1000;
+
+        location / {
+            proxy_pass http://sub2api;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_cache off;
+        }
+    }
+}
+```
+
+HTTP/2 keeps client connections persistent by default. Do not add a
+`Connection: keep-alive` header to HTTP/2 requests. The `proxy_http_version`,
+empty `Connection` header, and buffering directives keep the Nginx-to-Sub2API
+hop reusable and allow SSE frames to flush promptly.
+
+Verify the client-facing protocol after reloading Nginx:
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+curl -I --http2 https://your-domain.example/health
+```
+
+The `curl` response should show an HTTP/2 status line. These Nginx settings
+only cover the client-to-Nginx and Nginx-to-Sub2API hops. The connection pool
+from Sub2API to each upstream API is configured by the application.
+
 ### Database Migration Notes (PostgreSQL)
 
 - Migrations are applied in lexicographic order (e.g. `001_...sql`, `002_...sql`).

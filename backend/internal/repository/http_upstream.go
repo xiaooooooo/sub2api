@@ -348,6 +348,10 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 	if len(drainTimeouts) > 0 {
 		drainTimeout = drainTimeouts[0]
 	}
+	// Attach the shared trace at the single HTTP dispatch point so every
+	// protocol and every newly added upstream automatically gets the same
+	// connection and first-byte timings.
+	req = service.TraceGatewayUpstreamRequest(req)
 	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
 	resp, err := servertiming.Do(httpClientWithUpstreamFallbacks(client), req.WithContext(ctx))
 	if err != nil {
@@ -355,7 +359,15 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 		return resp, err
 	}
 	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	protocol := string(service.HTTPUpstreamProfileFromContext(req.Context()))
+	if protocol == "" {
+		protocol = "http_upstream"
+	}
+	resp.Body = &gatewayTimingBody{
+		ReadCloser: &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel},
+		ctx:        req.Context(),
+		protocol:   protocol,
+	}
 	return resp, nil
 }
 

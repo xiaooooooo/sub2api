@@ -81,7 +81,7 @@ func writeOpenAICompactSSEBridge(c *gin.Context, statusCode int, finalResponse [
 	if !committed {
 		header := c.Writer.Header()
 		header.Set("Content-Type", "text/event-stream")
-		header.Set("Cache-Control", "no-cache")
+		header.Set("Cache-Control", "no-cache, no-transform")
 		header.Set("Connection", "keep-alive")
 		header.Set("X-Accel-Buffering", "no")
 		c.Writer.WriteHeader(statusCode)

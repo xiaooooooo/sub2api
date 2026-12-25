@@ -93,6 +93,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	}
 
 	var resp *http.Response
+	SuppressGatewayOutputTimingBodyCloseLog(ctx)
+	defer func() {
+		if resp != nil {
+			LogGatewayOutputTiming(resp, "anthropic_api_key_passthrough")
+		}
+	}()
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
@@ -385,6 +391,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	startTime time.Time,
 	model string,
 ) (*streamingResult, error) {
+	defer LogGatewayOutputTiming(resp, "anthropic_api_key_passthrough")
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -397,6 +404,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
+	}
+	flushOutput := func() {
+		flusher.Flush()
+		recordGatewayFlush(resp)
 	}
 
 	writerSizeBeforeStream := w.Size()
@@ -414,9 +425,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			contentType = "text/event-stream"
 		}
 		c.Header("Content-Type", contentType)
-		if c.Writer.Header().Get("Cache-Control") == "" {
-			c.Header("Cache-Control", "no-cache")
-		}
+		c.Header("Cache-Control", "no-cache, no-transform")
 		if c.Writer.Header().Get("Connection") == "" {
 			c.Header("Connection", "keep-alive")
 		}
@@ -593,7 +602,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		if appendBlankLine && !clientDisconnected {
 			writeLineToClient("")
 			if !clientDisconnected {
-				flusher.Flush()
+				flushOutput()
 				lastDataAt = time.Now()
 				resetKeepaliveTimer()
 			}
@@ -624,7 +633,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				if !clientDisconnected && streamCommitted {
 					// 兜底补刷，确保最后一个未以空行结尾的事件也能及时送达客户端。
-					flusher.Flush()
+					flushOutput()
 				}
 				if !sawTerminalEvent {
 					if clientDisconnected && streamInterval > 0 {
@@ -669,7 +678,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					}
 					resetCurrentEvent()
 					if !clientDisconnected && streamCommitted {
-						flusher.Flush()
+						flushOutput()
 					}
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
@@ -697,7 +706,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					writeLineToClient("")
 					if !clientDisconnected {
 						// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
-						flusher.Flush()
+						flushOutput()
 						lastDataAt = time.Now()
 						resetKeepaliveTimer()
 					}
@@ -745,6 +754,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
+				}
+				if anthropicDataHasOutput(trimmed) {
+					recordGatewayFirstSSE(resp)
 				}
 				if firstTokenMs == nil && anthropicDataHasOutput(trimmed) {
 					ms := int(time.Since(startTime).Milliseconds())
@@ -821,7 +833,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during keepalive ping, continue draining upstream for usage: account=%d", account.ID)
 				continue
 			}
-			flusher.Flush()
+			flushOutput()
 			lastDataAt = time.Now()
 			resetKeepaliveTimer()
 		}

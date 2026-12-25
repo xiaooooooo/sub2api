@@ -235,6 +235,117 @@ underscores_in_headers on;
 
 Nginx 默认会丢弃名称中含下划线的请求头（如 `session_id`），这会导致多账号环境下的粘性会话功能失效。
 
+### 宿主机网络与连接参数优化
+
+下面的设置适用于承载 Sub2API 或 Nginx 的 Linux 宿主机，主要用于高并发流式请求。它们属于可选的宿主机调优，不需要写入 Sub2API 容器。
+仓库默认提供 Caddy 反向代理示例。只有在部署使用 Nginx 作为 HTTPS 前端时，才需要采用下面的 Nginx 配置。
+
+#### 开启 TCP BBR
+
+先查看当前拥塞控制算法：
+
+```bash
+sysctl net.ipv4.tcp_congestion_control
+sysctl net.core.default_qdisc
+```
+
+内核提供 BBR 时，可以持久化启用：
+
+```bash
+sudo tee /etc/sysctl.d/99-sub2api-network.conf >/dev/null <<'EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+sudo sysctl --system
+sysctl net.ipv4.tcp_congestion_control
+```
+
+最后一条命令应显示 `bbr`。如果宿主机内核没有提供 BBR，应保留现有算法，并按操作系统的正常维护流程升级内核。
+
+#### 调大文件描述符限制
+
+`ulimit -n` 只对当前 shell 临时生效。systemd 安装可以为服务设置持久限制：
+
+```bash
+ulimit -n 262144
+ulimit -n
+
+sudo mkdir -p /etc/systemd/system/sub2api.service.d
+sudo tee /etc/systemd/system/sub2api.service.d/limits.conf >/dev/null <<'EOF'
+[Service]
+LimitNOFILE=262144
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart sub2api
+sudo systemctl show sub2api --property=LimitNOFILE
+```
+
+Docker Compose 部署可以用下面的命令检查容器内限制：
+
+```bash
+docker compose exec sub2api sh -c 'ulimit -n'
+```
+
+仓库的 Compose 模板已经为 `sub2api` 设置 `nofile`。如果需要提高到 `262144`，在部署目录的覆盖文件中加入：
+
+```yaml
+services:
+  sub2api:
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+```
+
+应用覆盖文件前先用 `docker compose config` 检查合并结果，再只重建 `sub2api` 容器：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.custom.yml config | grep -A4 -n 'ulimits:'
+bash /opt/sub2api/update.sh
+docker compose exec sub2api sh -c 'ulimit -n'
+```
+
+如果使用 systemd 直接运行二进制，再使用上面的 `LimitNOFILE` drop-in，并按该服务的方式重启。
+
+#### Nginx 前端开启客户端 HTTP/2 与 Keep-Alive
+
+如果 Nginx 负责 HTTPS 入口，请在 TLS 监听器上开启 HTTP/2。Nginx 1.25.1 及更高版本使用 `http2 on`，旧版本使用注释中的 `listen ... http2` 写法：
+
+```nginx
+http {
+    underscores_in_headers on;
+
+    server {
+        listen 443 ssl;
+        http2 on;
+        # 旧版本 Nginx：listen 443 ssl http2;
+
+        keepalive_timeout 65s;
+        keepalive_requests 1000;
+
+        location / {
+            proxy_pass http://sub2api;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_cache off;
+        }
+    }
+}
+```
+
+HTTP/2 默认复用客户端连接，不要给 HTTP/2 请求手动添加 `Connection: keep-alive`。`proxy_http_version`、空的 `Connection` 请求头和关闭缓冲的配置用于复用 Nginx 到 Sub2API 的连接，并让 SSE 数据及时刷新。
+
+重载前后可以这样验证：
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+curl -I --http2 https://your-domain.example/health
+```
+
+`curl` 应显示 HTTP/2 状态行。这里的 Nginx 配置只覆盖客户端到 Nginx 以及 Nginx 到 Sub2API 两段链路，Sub2API 到各个上游 API 的连接池由应用自身配置。
+
 ## Codex Fast/Flex 策略说明
 
 管理员后台的 `系统设置 -> 网关服务 -> OpenAI Fast/Flex 策略` 只负责处理请求体中的 `service_tier`，不会修改 Codex 客户端的模型目录，也不会让 Codex UI 自动出现 Speed 或 `/fast` 选项。
