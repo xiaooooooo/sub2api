@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -303,16 +304,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// path behave more like a native Responses client.
 	if account.Type == AccountTypeAPIKey {
 		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" && (promptFrom(ctx) == nil || !promptAccount(account)) {
-			var reqBody map[string]any
-			if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
-				return nil, fmt.Errorf("unmarshal for prompt cache key injection: %w", err)
+			updated, changed, err := injectPromptCacheKeyPreservingJSON(responsesBody, trimmedKey)
+			if err != nil {
+				return nil, fmt.Errorf("patch prompt cache key: %w", err)
 			}
-			if existing, ok := reqBody["prompt_cache_key"].(string); !ok || strings.TrimSpace(existing) == "" {
-				reqBody["prompt_cache_key"] = trimmedKey
-				updated, err := json.Marshal(reqBody)
-				if err != nil {
-					return nil, fmt.Errorf("remarshal after prompt cache key injection: %w", err)
-				}
+			if changed {
 				responsesBody = updated
 			}
 		}
@@ -617,6 +613,23 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 	return result, handleErr
+}
+
+// injectPromptCacheKeyPreservingJSON adds the compatibility key with a local
+// JSON span edit. Decoding the whole Responses body into map[string]any and
+// re-marshalling it changes formatting and can disturb opaque provider fields.
+func injectPromptCacheKeyPreservingJSON(body []byte, key string) ([]byte, bool, error) {
+	if strings.TrimSpace(key) == "" {
+		return body, false, nil
+	}
+	if existing := gjson.GetBytes(body, "prompt_cache_key"); existing.Type == gjson.String && strings.TrimSpace(existing.String()) != "" {
+		return body, false, nil
+	}
+	updated, err := sjson.SetBytes(body, "prompt_cache_key", key)
+	if err != nil {
+		return body, false, err
+	}
+	return updated, true, nil
 }
 
 func ensureCodexOAuthInstructionsField(reqBody map[string]any) {

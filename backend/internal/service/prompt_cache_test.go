@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -20,6 +21,18 @@ import (
 type promptColdStartTestStore struct {
 	mu    sync.Mutex
 	owner string
+}
+
+type promptBindingCASStore struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *promptBindingCASStore) PromptBinding(_ context.Context, _, _, replacement string, _ time.Duration) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	return replacement, nil
 }
 
 func (s *promptColdStartTestStore) PromptBinding(context.Context, string, string, string, time.Duration) (string, error) {
@@ -127,7 +140,7 @@ func TestPromptCacheConfigIntRejectsUnsupportedFloatValues(t *testing.T) {
 	require.Equal(t, 1_000_000, value)
 }
 
-func TestPromptCacheChannelCanEnableGlobalDisabledAndGroupOverridesChannel(t *testing.T) {
+func TestPromptCacheGlobalDisabledOverridesChannelAndGroup(t *testing.T) {
 	groupID := int64(24)
 	channels := &ChannelService{}
 	channels.cache.Store(&channelCache{channelByGroupID: map[int64]*Channel{
@@ -154,22 +167,6 @@ func TestPromptCacheChannelCanEnableGlobalDisabledAndGroupOverridesChannel(t *te
 	router := &promptRouter{}
 	router.begin(c, &APIKey{UserID: 7, GroupID: &groupID}, "gpt-5.1", []byte(`{}`), cfg, channels, nil)
 	require.Nil(t, promptFrom(c.Request.Context()))
-
-	channelOnly := &ChannelService{}
-	channelOnly.cache.Store(&channelCache{channelByGroupID: map[int64]*Channel{
-		groupID: {FeaturesConfig: map[string]any{
-			"prompt_cache": map[string]any{"enabled": true, "tools_sort": false, "sticky_ttl": float64(1800)},
-		}},
-	}})
-	c, _ = gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
-	end := router.begin(c, &APIKey{UserID: 7, GroupID: &groupID}, "gpt-5.1", []byte(`{}`), cfg, channelOnly, nil)
-	defer end()
-	p := promptFrom(c.Request.Context())
-	require.NotNil(t, p)
-	require.True(t, p.cfg.Enabled)
-	require.False(t, p.cfg.ToolsSort)
-	require.Equal(t, 1800, p.cfg.StickyTTL)
 }
 
 func TestPromptCacheBytes(t *testing.T) {
@@ -178,7 +175,7 @@ func TestPromptCacheBytes(t *testing.T) {
 	body := func(x, y string) []byte {
 		return []byte(`{"model":"a", "tools":[ ` + x + `, ` + y + ` ], "messages":[{"z":1, "a":"hello"}]}`)
 	}
-	out, changed := sortedPromptTools(body(z, a))
+	out, changed := sortPromptToolArrays(body(z, a), false)
 	require.True(t, changed)
 	require.Equal(t, string(body(a, z)), string(out))
 	require.Equal(t, z, gjson.GetBytes(out, "tools.1").Raw)
@@ -191,7 +188,7 @@ func TestPromptCacheBytes(t *testing.T) {
 	require.NotEqual(t, first.key, promptFrom(promptTestContext(&promptRouter{}, string(body(z, a)), 8, "")).key)
 }
 
-func TestPromptCacheSortsToolsWhenCacheControlAlreadyExists(t *testing.T) {
+func TestPromptCachePreservesClientBreakpointPosition(t *testing.T) {
 	z := `{"function":{"parameters":{"z":3, "a":1}, "name":"z"},"type":"function","cache_control":{"type":"ephemeral"}}`
 	a := `{"name":"a","description":"first"}`
 	body := func(x, y string) []byte {
@@ -202,13 +199,13 @@ func TestPromptCacheSortsToolsWhenCacheControlAlreadyExists(t *testing.T) {
 	first := promptFrom(promptTestContext(&promptRouter{}, string(unsorted), 7, ""))
 	second := promptFrom(promptTestContext(&promptRouter{}, string(sorted), 7, ""))
 	require.True(t, first.markers)
-	require.Equal(t, first.key, second.key)
+	require.NotEqual(t, first.key, second.key)
 
 	account := promptTestAccount(1, "anthropic-org")
 	account.Platform = PlatformAnthropic
 	prepared := preparePrompt(promptTestContext(&promptRouter{}, string(unsorted), 7, ""), &account, unsorted, "anthropic")
-	require.Equal(t, string(sorted), string(prepared))
-	require.Equal(t, z, gjson.GetBytes(prepared, "tools.1").Raw)
+	require.Equal(t, string(unsorted), string(prepared))
+	require.Equal(t, z, gjson.GetBytes(prepared, "tools.0").Raw)
 	require.Equal(t, `{"content":"keep these bytes"}`, gjson.GetBytes(prepared, "messages.0").Raw)
 	require.Equal(t, 1, strings.Count(string(prepared), `"cache_control"`))
 }
@@ -233,28 +230,41 @@ func TestPromptCacheAnthropic(t *testing.T) {
 	require.Equal(t, "question", gjson.Get(out, "messages.1.content").Str)
 	for _, marker := range []string{`"cache_control":null`, `"cache_control":false`, `"cache_control":{"type":"ephemeral"}`, `"cache_\u0063ontrol":{}`} {
 		body := strings.Replace(long, `"name":"a"`, `"name":"a",`+marker, 1)
-		want, changed := sortedPromptTools([]byte(body))
-		require.True(t, changed)
-		require.Equal(t, string(want), prepare(body, true))
+		require.Equal(t, body, prepare(body, true))
 		require.Equal(t, 1, strings.Count(body, marker))
 	}
 	short := `{"system":"short","messages":[{"content":"` + strings.Repeat("x", 4500) + `"}]}`
 	require.Equal(t, short, prepare(short, true))
 }
 
-func TestPromptCacheAnthropicUsesGlobalOneHourTTL(t *testing.T) {
+func TestPromptCacheGlobalOneHourPreferenceRequiresExplicitChannelSupport(t *testing.T) {
 	a := promptTestAccount(1, "a")
 	a.Platform = PlatformAnthropic
 	body := []byte(`{"system":"` + strings.Repeat("界", 3500) + `","messages":[{"role":"user","content":"question"}]}`)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
 	group := int64(24)
-	cfg := promptTestConfig()
-	cfg.PromptCache.AnthropicTTL = "1h"
-	(&promptRouter{}).begin(c, &APIKey{UserID: 1, GroupID: &group}, "claude-sonnet", body, cfg, nil, nil)
-
-	prepared := preparePrompt(c.Request.Context(), &a, body, "anthropic")
-	require.Equal(t, 1, strings.Count(string(prepared), `"ttl":"1h"`))
+	prepare := func(features map[string]any) []byte {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		cfg := promptTestConfig()
+		cfg.PromptCache.AnthropicTTL = "1h"
+		var channels *ChannelService
+		if features != nil {
+			channels = &ChannelService{}
+			channels.cache.Store(&channelCache{channelByGroupID: map[int64]*Channel{
+				group: {FeaturesConfig: map[string]any{"prompt_cache": features}},
+			}})
+		}
+		(&promptRouter{}).begin(c, &APIKey{UserID: 1, GroupID: &group}, "claude-sonnet", body, cfg, channels, nil)
+		return preparePrompt(c.Request.Context(), &a, body, "anthropic")
+	}
+	require.NotContains(t, string(prepare(nil)), `"ttl":"1h"`, "global TTL is a preference, not channel capability")
+	require.Equal(t, 1, strings.Count(string(prepare(map[string]any{"supports_1h": true})), `"ttl":"1h"`))
+	require.NotContains(t, string(prepare(map[string]any{"supports_1h": false})), `"ttl":"1h"`)
+	require.Equal(t, 1, strings.Count(string(prepare(map[string]any{"anthropic_ttl": "1h"})), `"ttl":"1h"`))
+	require.NotContains(t, string(prepare(map[string]any{
+		"anthropic_ttl": "1h",
+		"groups":        map[string]any{"24": map[string]any{"supports_1h": false}},
+	})), `"ttl":"1h"`, "group capability override must take precedence")
 }
 func TestPromptCacheOpenAI(t *testing.T) {
 	a := promptTestAccount(1, "a")
@@ -274,6 +284,187 @@ func TestPromptCacheOpenAI(t *testing.T) {
 	require.Equal(t, explicit, run(explicit, true))
 	for _, state := range []string{`{"cachedContent":"x"}`, `{"input":[{"encrypted_content":"x"}]}`, `{"previous_response_id":"resp_id"}`} {
 		require.Nil(t, promptFrom(promptTestContext(&promptRouter{}, state, 1, "session")))
+	}
+}
+
+func TestPromptCacheOpenAIAutoUsesGlobalSetting(t *testing.T) {
+	a := promptTestAccount(1, "a")
+	long := []byte(`{"instructions":"` + strings.Repeat("a", 3800) + `","input":"hello"}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	group := int64(24)
+	cfg := promptTestConfig()
+	cfg.PromptCache.OpenAIAuto = true
+	(&promptRouter{}).begin(c, &APIKey{UserID: 1, GroupID: &group}, "gpt-5.1", long, cfg, nil, nil)
+
+	prepared := preparePrompt(c.Request.Context(), &a, long, "openai")
+	require.NotEmpty(t, gjson.GetBytes(prepared, "prompt_cache_key").Str)
+	require.True(t, promptFrom(c.Request.Context()).allowOpenAI)
+}
+
+func TestPromptCacheResponsesWire(t *testing.T) {
+	const z = `{"type":"function","name":"z","parameters":{"type":"object", "properties":{}}}`
+	const a = `{"type":"function","name":"a"}`
+	const success = `{"id":"resp_ok","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1}}`
+	for _, tc := range []struct {
+		name                                                string
+		allow, short, legacy, reject, explicit, passthrough bool
+	}{
+		{name: "unlisted"},
+		{name: "unlisted with legacy relay", legacy: true},
+		{name: "below threshold", allow: true, short: true},
+		{name: "allowed", allow: true},
+		{name: "client key", explicit: true},
+		{name: "rejected auto key", allow: true, reject: true},
+		{name: "passthrough rejected auto key", allow: true, reject: true, passthrough: true},
+		{name: "passthrough unlisted", legacy: true, passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := strings.Repeat("x", 3800)
+			if tc.short {
+				prefix = "short"
+			}
+			body := []byte(`{"model":"gpt-5.4","instructions":"` + prefix + `","input":"hello","tools":[` + z + "," + a + `],"prompt_cache_retention":"24h"}`)
+			if tc.explicit {
+				body = append(body[:len(body)-1], `,"prompt_cache_key":"client"}`...)
+			}
+			c := newOpenAIRejectedFieldTestContext(body)
+			group := int64(24)
+			api := &APIKey{ID: 42, UserID: 7, GroupID: &group}
+			c.Set("api_key", api)
+			upstream := &httpUpstreamRecorder{}
+			if tc.reject {
+				upstream.responses = append(upstream.responses, newOpenAIRejectedFieldTestResponse(400, `{"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}`))
+			}
+			upstream.responses = append(upstream.responses, newOpenAIRejectedFieldTestResponse(http.StatusOK, success))
+			svc := newOpenAIRejectedFieldTestService(upstream)
+			svc.cfg.PromptCache = promptTestConfig().PromptCache
+			// Keep this table focused on the channel allowlist. The global switch is
+			// covered by TestPromptCacheOpenAIAutoUsesGlobalSetting.
+			svc.cfg.PromptCache.OpenAIAuto = false
+			svc.cfg.GatewayPauses = &config.GatewayPauses{}
+			if tc.legacy {
+				svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"compat.example"}
+			}
+			if tc.allow {
+				svc.channelService = &ChannelService{}
+				svc.channelService.cache.Store(&channelCache{channelByGroupID: map[int64]*Channel{group: {FeaturesConfig: map[string]any{"prompt_cache": map[string]any{"openai_auto": true}}}}})
+			}
+			defer svc.BeginPromptCache(c, api, "gpt-5.4", body)()
+			ctx := c.Request.Context()
+			account := newOpenAIRejectedFieldTestAccount()
+			account.Extra["openai_passthrough"] = tc.passthrough
+			result, err := svc.Forward(ctx, c, account, body)
+			require.NoError(t, err)
+			FinishPromptAttempt(ctx, account, result, err)
+			require.NotNil(t, result.PromptCache)
+			require.True(t, result.PromptCache.ToolsSorted)
+			require.Equal(t, tc.allow && !tc.short && !tc.reject, result.PromptCache.AutoPromptCacheKey)
+			if tc.reject {
+				require.Len(t, upstream.bodies, 2)
+				require.True(t, strings.HasPrefix(gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").Str, "pc_"))
+				require.Len(t, svc.cfg.GatewayPauses.Snapshot(), 1)
+				firstSession := upstream.requests[0].Header.Get("session_id")
+				require.NotEmpty(t, firstSession)
+				require.Equal(t, firstSession, upstream.requests[1].Header.Get("session_id"))
+
+				// A new request during the pause must skip the rejected parameter.
+				next := newOpenAIRejectedFieldTestContext(body)
+				next.Set("api_key", api)
+				defer svc.BeginPromptCache(next, api, "gpt-5.4", body)()
+				upstream.responses = append(upstream.responses, newOpenAIRejectedFieldTestResponse(http.StatusOK, success))
+				_, err = svc.Forward(next.Request.Context(), next, account, body)
+				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 3)
+				require.Equal(t, upstream.bodies[1], upstream.bodies[2])
+				require.Equal(t, firstSession, upstream.requests[2].Header.Get("session_id"))
+			} else {
+				require.Len(t, upstream.bodies, 1)
+			}
+			wire := upstream.lastBody
+			require.Equal(t, z, gjson.GetBytes(wire, "tools.1").Raw)
+			require.Equal(t, "24h", gjson.GetBytes(wire, "prompt_cache_retention").Str)
+			key := gjson.GetBytes(wire, "prompt_cache_key")
+			switch {
+			case tc.explicit:
+				require.Equal(t, "client", key.Str)
+			case tc.allow && !tc.short && !tc.reject:
+				require.Equal(t, promptFrom(ctx).hint, key.Str)
+			case tc.legacy && !tc.passthrough:
+				require.NotEmpty(t, key.Str)
+			default:
+				require.False(t, key.Exists())
+			}
+		})
+	}
+}
+
+func TestPromptCacheGeminiNativeWire(t *testing.T) {
+	const z = `{"parameters":{"type":"object", "properties":{}}, "name":"z"}`
+	const a = `{"name":"a"}`
+	for _, field := range []string{"functionDeclarations", "function_declarations"} {
+		t.Run(field, func(t *testing.T) {
+			payload := func(left, right string) []byte {
+				return []byte(`{"contents":[{"parts":[{"text":"hello"}]}],"tools":[{"` + field + `":[ ` + left + ", " + right + ` ]}]}`)
+			}
+			body, want := payload(z, a), payload(a, z)
+			upstream := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`)}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: promptTestConfig()}
+			account := promptTestAccount(1, "gemini-org")
+			account.Platform = PlatformGemini
+			account.Credentials = map[string]any{"api_key": "test"}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", nil)
+			const model = "gemini-2.5-flash"
+			defer (&promptRouter{}).begin(c, &APIKey{UserID: 7}, model, body, svc.cfg, nil, nil)()
+			ctx := c.Request.Context()
+			result, err := svc.ForwardNative(ctx, c, &account, model, "generateContent", false, body)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(upstream.lastBody))
+			_, prefix := promptPrefix(want, "7", model, true)
+			require.Equal(t, prefix, promptFrom(ctx).prefix)
+			FinishPromptAttempt(ctx, &account, result, err)
+			require.NotNil(t, result.PromptCache)
+			require.True(t, result.PromptCache.ToolsSorted)
+			require.Equal(t, 10, result.PromptCache.InputTokens)
+		})
+	}
+}
+
+func TestPromptCacheGeminiCompatWire(t *testing.T) {
+	const model = "gemini-2.5-flash"
+	const success = `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`
+	const payload = `{"model":"gemini-2.5-flash","tools":[{"name":"z"},{"name":"a"}],"messages":[{"role":"user","content":"hello"}],"max_tokens":128,"temperature":0}`
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sort=%t", enabled), func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				newOpenAIRejectedFieldTestResponse(400, `{"error":{"message":"invalid thought_signature"}}`),
+				newOpenAIRejectedFieldTestResponse(200, success),
+			}}
+			svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: promptTestConfig()}
+			svc.cfg.PromptCache.ToolsSort = enabled
+			account := promptTestAccount(1, "gemini-org")
+			account.Platform = PlatformGemini
+			account.Credentials = map[string]any{"api_key": "test"}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			defer (&promptRouter{}).begin(c, &APIKey{UserID: 7}, model, []byte(payload), svc.cfg, nil, nil)()
+			ctx := c.Request.Context()
+			result, err := svc.Forward(ctx, c, &account, []byte(payload))
+			require.NoError(t, err)
+			require.Len(t, upstream.bodies, 2)
+			first := "z"
+			if enabled {
+				first = "a"
+			}
+			for _, wire := range upstream.bodies {
+				require.Equal(t, first, gjson.GetBytes(wire, "tools.0.functionDeclarations.0.name").Str)
+				require.Equal(t, "128", gjson.GetBytes(wire, "generationConfig.maxOutputTokens").Raw)
+				require.Equal(t, "0", gjson.GetBytes(wire, "generationConfig.temperature").Raw)
+			}
+			FinishPromptAttempt(ctx, &account, result, err)
+			require.Equal(t, enabled, result.PromptCache.ToolsSorted)
+		})
 	}
 }
 
@@ -309,6 +500,8 @@ func TestPromptCachePriorityAndSwitch(t *testing.T) {
 	p.exchange(ctx, p.primary)
 	initialGroups := p.tiers(ctx, accountPriorityTiers(accounts), model, nil)
 	require.Len(t, initialGroups, 1, "a healthy sticky domain must not expose other domains")
+	require.ElementsMatch(t, []int64{1, 2}, []int64{initialGroups[0][0].ID, initialGroups[0][1].ID})
+	require.NotContains(t, p.members, int64(4), "an account that cannot serve the model must not join the cache domain")
 	ctx, p = start()
 	groups := p.tiers(ctx, accountPriorityTiers(accounts), model, nil)
 	require.Len(t, groups, 1, "other domains must wait for a full-domain 429")
@@ -327,7 +520,14 @@ func TestPromptCachePriorityAndSwitch(t *testing.T) {
 		return res.Account.ID
 	}
 	require.Equal(t, int64(2), selectKey(nil))
-	require.Equal(t, int64(1), selectKey(map[int64]struct{}{2: {}}))
+	// Account 1 is at capacity, so capacity fallback uses the backup domain
+	// instead of queueing on a full key, even when 429 overflow is disabled.
+	p.cfg.Overflow = false
+	require.Equal(t, int64(3), selectKey(map[int64]struct{}{2: {}}))
+	require.False(t, p.capacityFallback)
+	require.Nil(t, p.attempted)
+	require.Equal(t, "main", p.exchange(ctx, promptBinding{}).Domain)
+	p.cfg.Overflow = true
 	FinishPromptAttempt(ctx, &accounts[0], nil, &UpstreamFailoverError{StatusCode: 429})
 	FinishPromptAttempt(ctx, &accounts[1], nil, &UpstreamFailoverError{StatusCode: 429})
 	require.Equal(t, int64(3), selectKey(map[int64]struct{}{1: {}, 2: {}}))
@@ -354,6 +554,109 @@ func TestPromptCachePriorityAndSwitch(t *testing.T) {
 		FinishPromptAttempt(ctx, &accounts[2], &OpenAIForwardResult{}, nil)
 	}
 	require.Equal(t, "backup", p.exchange(ctx, promptBinding{}).Domain)
+}
+
+func TestPromptCacheBindingCannotDemoteHigherPriority(t *testing.T) {
+	accounts := []Account{promptTestAccount(1, "priority-one"), promptTestAccount(2, "priority-two")}
+	accounts[0].Priority = 1
+	accounts[1].Priority = 2
+	ctx := promptTestContext(&promptRouter{}, `{}`, 7, "priority-recovery")
+	p := promptFrom(ctx)
+	p.loaded = true
+	p.binding = promptTarget(&accounts[1], p.model)
+	p.primary = p.binding
+	groups := p.tiers(ctx, accountPriorityTiers(accounts), p.model, nil)
+	require.Len(t, groups, 2)
+	require.Equal(t, []int64{1}, []int64{groups[0][0].ID})
+	require.Equal(t, []int64{2}, []int64{groups[1][0].ID})
+}
+
+func TestPromptCacheUnavailableBoundDomainFallsBackWithoutRebinding(t *testing.T) {
+	accounts := []Account{promptTestAccount(1, "new-domain")}
+	ctx := promptTestContext(&promptRouter{}, "{}", 7, "stale-binding")
+	p := promptFrom(ctx)
+	p.loaded = true
+	p.binding = promptBinding{Domain: "deleted-domain", Model: p.model, Scope: PlatformOpenAI + "/api"}
+	p.primary = p.binding
+	store := &promptBindingCASStore{}
+	p.store = store
+	groups := p.tiers(ctx, accountPriorityTiers(accounts), p.model, nil)
+	require.Len(t, groups, 1)
+	require.Equal(t, []int64{accounts[0].ID}, []int64{groups[0][0].ID})
+
+	result := &OpenAIForwardResult{}
+	FinishPromptAttempt(ctx, &accounts[0], result, nil)
+	require.Zero(t, store.calls, "temporary fallback cannot permanently replace the bound domain")
+	require.Equal(t, "deleted-domain", p.binding.Domain)
+	require.True(t, result.PromptCache.OverflowUsed)
+}
+
+func TestPromptCacheRecoveredBindingDoesNotRebindOnTemporaryOverflow(t *testing.T) {
+	accounts := []Account{promptTestAccount(1, "main"), promptTestAccount(2, "backup")}
+	ctx := promptTestContext(&promptRouter{}, "{}", 7, "stale-recovery")
+	p := promptFrom(ctx)
+	p.loaded = true
+	p.binding = promptBinding{Domain: "deleted-domain", Model: p.model, Scope: PlatformOpenAI + "/api"}
+	p.primary = p.binding
+	groups := p.tiers(ctx, accountPriorityTiers(accounts[:1]), p.model, nil)
+	require.Len(t, groups, 1)
+	require.Equal(t, [][]int64{{accounts[0].ID}}, accountIDsByPromptTier(groups))
+
+	// The original domain returns to the account snapshot. The stale marker must
+	// clear before a later temporary overflow succeeds on the backup domain.
+	accounts[0].Extra["cache_domain"] = "deleted-domain"
+	groups = p.tiers(ctx, accountPriorityTiers(accounts), p.model, nil)
+	require.Len(t, groups, 1)
+	require.Equal(t, [][]int64{{accounts[0].ID}}, accountIDsByPromptTier(groups))
+
+	p.retryableFailures = map[int64]struct{}{accounts[0].ID: {}}
+	groups = p.tiers(ctx, accountPriorityTiers(accounts), p.model, nil)
+	require.Equal(t, [][]int64{{accounts[0].ID}, {accounts[1].ID}}, accountIDsByPromptTier(groups))
+	result := &ForwardResult{}
+	FinishPromptAttempt(ctx, &accounts[1], result, nil)
+	require.True(t, result.PromptCache.OverflowUsed)
+	require.Equal(t, "deleted-domain", p.binding.Domain)
+}
+
+func TestPromptCacheFirst503TemporarilySelectsBackup(t *testing.T) {
+	group := int64(24)
+	accounts := []Account{promptTestAccount(1, "main"), promptTestAccount(2, "backup")}
+	ctx := promptTestContext(&promptRouter{}, "{}", 7, "first-503")
+	p := promptFrom(ctx)
+	p.loaded = true
+	p.binding = promptTarget(&accounts[0], p.model)
+	p.primary = p.binding
+
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	defer resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cfg:                newSchedulerTestSubscriptionPriorityConfig(),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{}}),
+	}
+	selectAccount := func(excluded map[int64]struct{}) *Account {
+		selection, _, err := svc.SelectAccountWithScheduler(ctx, &group, "", "", p.model, excluded, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.NotNil(t, selection)
+		require.NotNil(t, selection.Account)
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+		return selection.Account
+	}
+
+	failedAccount := selectAccount(nil)
+	require.Equal(t, int64(1), failedAccount.ID)
+	FinishPromptAttempt(ctx, failedAccount, nil, &UpstreamFailoverError{StatusCode: 503})
+	require.False(t, p.tripped, "one 503 is below the configured circuit threshold")
+
+	backupAccount := selectAccount(map[int64]struct{}{failedAccount.ID: {}})
+	require.Equal(t, int64(2), backupAccount.ID)
+	result := &OpenAIForwardResult{}
+	FinishPromptAttempt(ctx, backupAccount, result, nil)
+	require.NotNil(t, result.PromptCache)
+	require.True(t, result.PromptCache.OverflowUsed)
+	require.Equal(t, "main", p.binding.Domain, "a one-off 503 overflow must not permanently rebind the session")
 }
 
 func TestPromptCacheColdAnchorRebindsAfterCircuitTrips(t *testing.T) {
@@ -399,7 +702,11 @@ func TestPromptCacheConcurrentAnchor(t *testing.T) {
 	leader := &promptRequest{router: r, cfg: promptTestConfig().PromptCache, primary: promptBinding{Domain: "x"}}
 	leader.cfg.ColdWait = true
 	leader.cfg.ColdWaitMaxMS = 10
-	follower := *leader
+	follower := &promptRequest{
+		router:  leader.router,
+		cfg:     leader.cfg,
+		primary: leader.primary,
+	}
 	leader.coldStart(context.Background())
 	defer leader.release()
 	start := time.Now()

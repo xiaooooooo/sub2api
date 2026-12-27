@@ -979,6 +979,95 @@ func normalizeOpenAIResponsesImageGenerationTools(reqBody map[string]any) bool {
 	return modified
 }
 
+// normalizeOpenAIResponsesImageGenerationToolsRaw applies compatibility edits
+// only inside legacy image_generation tool objects. It leaves unrelated request
+// bytes, including input history and other tools, untouched.
+func normalizeOpenAIResponsesImageGenerationToolsRaw(body []byte) ([]byte, bool, error) {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return body, false, nil
+	}
+
+	edits := make([]jsonSpanEdit, 0, 2)
+	var editErr error
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if !tool.IsObject() || strings.TrimSpace(tool.Get("type").String()) != "image_generation" {
+			return true
+		}
+
+		normalized := []byte(tool.Raw)
+		changed := false
+		if !tool.Get("output_format").Exists() {
+			format := strings.TrimSpace(tool.Get("format").String())
+			if format != "" {
+				encoded, err := json.Marshal(format)
+				if err != nil {
+					editErr = err
+					return false
+				}
+				next, err := sjson.SetRawBytes(normalized, "output_format", encoded)
+				if err != nil {
+					editErr = err
+					return false
+				}
+				normalized = next
+				changed = true
+			}
+		}
+		compression := tool.Get("compression")
+		if !tool.Get("output_compression").Exists() && compression.Exists() && compression.Type != gjson.Null {
+			var err error
+			normalized, err = sjson.SetRawBytes(normalized, "output_compression", []byte(compression.Raw))
+			if err != nil {
+				editErr = err
+				return false
+			}
+			changed = true
+		}
+		for _, field := range []string{"format", "compression"} {
+			if tool.Get(field).Exists() {
+				var err error
+				normalized, err = sjson.DeleteBytes(normalized, field)
+				if err != nil {
+					editErr = err
+					return false
+				}
+				changed = true
+			}
+		}
+		imageModel := strings.ToLower(strings.TrimSpace(tool.Get("model").String()))
+		if strings.HasPrefix(imageModel, "gpt-image-2") && tool.Get("input_fidelity").Exists() {
+			var err error
+			normalized, err = sjson.DeleteBytes(normalized, "input_fidelity")
+			if err != nil {
+				editErr = err
+				return false
+			}
+			changed = true
+		}
+		if changed {
+			edit, ok := newJSONSpanEdit(tool, string(normalized))
+			if !ok {
+				editErr = fmt.Errorf("locate image_generation tool for raw normalization")
+				return false
+			}
+			edits = append(edits, edit)
+		}
+		return true
+	})
+	if editErr != nil {
+		return body, false, editErr
+	}
+	if len(edits) == 0 {
+		return body, false, nil
+	}
+	normalized, ok := applyJSONSpanEdits(body, edits)
+	if !ok {
+		return body, false, fmt.Errorf("apply image_generation tool raw normalization")
+	}
+	return normalized, true, nil
+}
+
 func normalizeOpenAIResponseFormatSchemas(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false

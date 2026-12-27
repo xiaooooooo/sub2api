@@ -14,6 +14,48 @@
         class="border-t border-gray-100 dark:border-dark-700">
         <summary class="cursor-pointer px-6 py-4 font-medium text-gray-800 dark:text-gray-100">{{ label(group.name) }}</summary>
         <div class="space-y-5 px-6 pb-6">
+          <section v-if="group.name === 'cache' && draft" class="space-y-4 rounded-lg border border-gray-200 p-4 dark:border-dark-700">
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <label for="prompt_cache_enabled" class="text-sm font-medium text-gray-800 dark:text-gray-200">{{ label('prompt_cache_enabled') }}</label>
+                <p id="prompt_cache_enabled-hint" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">{{ label('prompt_cache_enabled_hint') }}</p>
+              </div>
+              <Toggle id="prompt_cache_enabled" v-model="draft.prompt_cache.enabled"
+                :aria-label="label('prompt_cache_enabled')" aria-describedby="prompt_cache_enabled-hint" />
+            </div>
+            <details>
+              <summary class="cursor-pointer text-sm font-medium text-gray-700 dark:text-gray-200">{{ label('prompt_cache_options') }}</summary>
+              <div class="mt-4 space-y-5">
+                <div v-for="key in promptCacheToggles" :key="key" class="flex items-center justify-between gap-4">
+                  <div>
+                    <label :for="'prompt_cache_' + key" class="text-sm font-medium text-gray-800 dark:text-gray-200">{{ label('prompt_cache_' + key) }}</label>
+                    <p :id="'prompt_cache_' + key + '-hint'" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">{{ label('prompt_cache_' + key + '_hint') }}</p>
+                  </div>
+                  <Toggle :id="'prompt_cache_' + key" v-model="draft.prompt_cache[key]"
+                    :aria-label="label('prompt_cache_' + key)" :aria-describedby="'prompt_cache_' + key + '-hint'" />
+                </div>
+                <div v-for="field in promptCacheNumbers" :key="field.key" class="flex items-center justify-between gap-4">
+                  <div>
+                    <label :for="'prompt_cache_' + field.key" class="text-sm font-medium text-gray-800 dark:text-gray-200">{{ label('prompt_cache_' + field.key) }}</label>
+                    <p :id="'prompt_cache_' + field.key + '-hint'" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">{{ label('prompt_cache_' + field.key + '_hint') }}</p>
+                  </div>
+                  <input :id="'prompt_cache_' + field.key" v-model.number="draft.prompt_cache[field.key]" type="number"
+                    class="input w-28 shrink-0" required :min="field.min" :max="field.max"
+                    :aria-describedby="'prompt_cache_' + field.key + '-hint'" />
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <div>
+                    <label for="prompt_cache_anthropic_ttl" class="text-sm font-medium text-gray-800 dark:text-gray-200">{{ label('prompt_cache_anthropic_ttl') }}</label>
+                    <p id="prompt_cache_anthropic_ttl-hint" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">{{ label('prompt_cache_anthropic_ttl_hint') }}</p>
+                  </div>
+                  <select id="prompt_cache_anthropic_ttl" v-model="draft.prompt_cache.anthropic_ttl" class="input w-auto shrink-0">
+                    <option value="5m">{{ label('prompt_cache_ttl_5m') }}</option>
+                    <option value="1h">{{ label('prompt_cache_ttl_1h') }}</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+          </section>
           <p v-if="group.name === 'cache'" class="text-xs text-gray-500 dark:text-gray-400">
             {{ label('note') }}
             <router-link to="/admin/accounts" class="text-primary-600 hover:underline">{{ label('link') }} →</router-link>
@@ -154,8 +196,41 @@ const groups = [
 
 type Field = typeof groups[number]['fields'][number]
 type Keys<K> = Extract<Field, { kind: K }>['key']
+interface PromptCacheValues {
+  enabled: boolean
+  domain_routing: boolean
+  model_pinning: boolean
+  tools_sort: boolean
+  anthropic_auto: boolean
+  openai_auto: boolean
+  overflow: boolean
+  cold_anchor: boolean
+  cold_wait: boolean
+  metrics: boolean
+  sticky_ttl: number
+  min_tokens: number
+  circuit_failures: number
+  cold_wait_max_ms: number
+  anthropic_ttl: '5m' | '1h'
+}
+const defaultPromptCache: PromptCacheValues = {
+  enabled: false, domain_routing: false, model_pinning: false, tools_sort: false,
+  anthropic_auto: false, openai_auto: false, overflow: false, cold_anchor: false,
+  cold_wait: false, metrics: false, sticky_ttl: 600, min_tokens: 1024,
+  circuit_failures: 3, cold_wait_max_ms: 300, anthropic_ttl: '5m',
+}
+const promptCacheToggles = [
+  'domain_routing', 'model_pinning', 'tools_sort', 'anthropic_auto', 'openai_auto',
+  'overflow', 'cold_anchor', 'cold_wait', 'metrics',
+] as const satisfies readonly (keyof PromptCacheValues)[]
+const promptCacheNumbers = [
+  { key: 'sticky_ttl', min: 1, max: 86400 },
+  { key: 'min_tokens', min: 1, max: 1000000 },
+  { key: 'circuit_failures', min: 1, max: 100 },
+  { key: 'cold_wait_max_ms', min: 1, max: 500 },
+] as const satisfies readonly { key: keyof PromptCacheValues; min: number; max: number }[]
 type Values = Record<Keys<'toggle'>, boolean> & Record<Keys<'number'>, number> &
-  Record<Keys<'list'>, string[]> & { gzip_mode: 'auto' | 'off' | 'list' }
+  Record<Keys<'list'>, string[]> & { gzip_mode: 'auto' | 'off' | 'list'; prompt_cache: PromptCacheValues }
 interface Settings { version: number; values: Values; defaults: Values; pauses?: Pause[] }
 const examples: Record<Keys<'list'>, string> = {
   cache_hosts: 'relay.example.com', gzip_hosts: 'relay.example.com',
@@ -205,7 +280,7 @@ function resetSelection() {
 
 function fill(values: Values) {
   resetSelection()
-  draft.value = { ...values }
+  draft.value = { ...values, prompt_cache: { ...defaultPromptCache, ...values.prompt_cache } }
   for (const key of listKeys) rules.value[key] = (values[key] ?? []).join('\n')
 }
 function restore() {
@@ -266,6 +341,13 @@ async function save() {
         app.showError(label(field.key) + ' · ' + field.min + '–' + field.max)
         return false
       }
+    }
+  }
+  for (const field of promptCacheNumbers) {
+    const value = values.prompt_cache[field.key]
+    if (!Number.isInteger(value) || value < field.min || value > field.max) {
+      app.showError(label('prompt_cache_' + field.key) + ' · ' + field.min + '–' + field.max)
+      return false
     }
   }
   const missingList = [

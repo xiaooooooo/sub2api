@@ -11,41 +11,42 @@ import (
 
 // GatewayTuning is immutable once published. Disabled features retain their lists and limits.
 type GatewayTuning struct {
-	HeaderKeepalive    bool     `json:"header_keepalive"`
-	Heartbeat          int      `json:"heartbeat"`
-	StreamTimeout      int      `json:"stream_timeout"`
-	KeyEnabled         bool     `json:"key_enabled"`
-	KeyLimit           int      `json:"key_limit"`
-	KeyWaiting         int      `json:"key_waiting"`
-	KeyWaitSeconds     int      `json:"key_wait_seconds"`
-	KeyHeartbeat       bool     `json:"key_heartbeat"`
-	MaxSwitches        int      `json:"max_switches"`
-	CacheEnabled       bool     `json:"cache_enabled"`
-	CacheAuto          bool     `json:"cache_auto"`
-	CacheHosts         []string `json:"cache_hosts"`
-	IncrementalEnabled bool     `json:"incremental_enabled"`
-	IncrementalTargets []string `json:"incremental_targets"`
-	GzipMode           string   `json:"gzip_mode"`
-	GzipHosts          []string `json:"gzip_hosts"`
-	TransportHosts     []string `json:"transport_hosts"`
-	KeepAlive          bool     `json:"keep_alive"`
-	IdleSeconds        int      `json:"idle_seconds"`
-	MaxIdle            int      `json:"max_idle"`
-	IdlePerHost        int      `json:"idle_per_host"`
-	ConnectionsPerHost int      `json:"connections_per_host"`
-	DirectH2Fallback   bool     `json:"h2_fallback"`
-	ForceHTTP          bool     `json:"force_http"`
-	WSRouter           bool     `json:"ws_router"`
-	WSKeyLimit         int      `json:"ws_key_limit"`
-	Sticky             bool     `json:"sticky"`
-	StickySeconds      int      `json:"sticky_seconds"`
-	Escape             bool     `json:"escape"`
-	SlowMs             int      `json:"slow_ms"`
-	SlowCount          int      `json:"slow_count"`
-	ErrorPercent       float64  `json:"error_percent"`
-	SampleSeconds      int      `json:"sample_seconds"`
-	Overload           bool     `json:"overload"`
-	OverloadSeconds    int      `json:"overload_seconds"`
+	HeaderKeepalive    bool              `json:"header_keepalive"`
+	Heartbeat          int               `json:"heartbeat"`
+	StreamTimeout      int               `json:"stream_timeout"`
+	KeyEnabled         bool              `json:"key_enabled"`
+	KeyLimit           int               `json:"key_limit"`
+	KeyWaiting         int               `json:"key_waiting"`
+	KeyWaitSeconds     int               `json:"key_wait_seconds"`
+	KeyHeartbeat       bool              `json:"key_heartbeat"`
+	MaxSwitches        int               `json:"max_switches"`
+	CacheEnabled       bool              `json:"cache_enabled"`
+	CacheAuto          bool              `json:"cache_auto"`
+	CacheHosts         []string          `json:"cache_hosts"`
+	IncrementalEnabled bool              `json:"incremental_enabled"`
+	IncrementalTargets []string          `json:"incremental_targets"`
+	GzipMode           string            `json:"gzip_mode"`
+	GzipHosts          []string          `json:"gzip_hosts"`
+	TransportHosts     []string          `json:"transport_hosts"`
+	KeepAlive          bool              `json:"keep_alive"`
+	IdleSeconds        int               `json:"idle_seconds"`
+	MaxIdle            int               `json:"max_idle"`
+	IdlePerHost        int               `json:"idle_per_host"`
+	ConnectionsPerHost int               `json:"connections_per_host"`
+	DirectH2Fallback   bool              `json:"h2_fallback"`
+	ForceHTTP          bool              `json:"force_http"`
+	WSRouter           bool              `json:"ws_router"`
+	WSKeyLimit         int               `json:"ws_key_limit"`
+	Sticky             bool              `json:"sticky"`
+	StickySeconds      int               `json:"sticky_seconds"`
+	Escape             bool              `json:"escape"`
+	SlowMs             int               `json:"slow_ms"`
+	SlowCount          int               `json:"slow_count"`
+	ErrorPercent       float64           `json:"error_percent"`
+	SampleSeconds      int               `json:"sample_seconds"`
+	Overload           bool              `json:"overload"`
+	OverloadSeconds    int               `json:"overload_seconds"`
+	PromptCache        PromptCacheConfig `json:"prompt_cache"`
 
 	Policies map[string]OpenAITransportPolicy `json:"-"`
 }
@@ -103,7 +104,29 @@ func (c *Config) GatewayDefaults() GatewayTuning {
 		SampleSeconds:      300,
 		Overload:           true,
 		OverloadSeconds:    15,
+		PromptCache:        promptCacheGatewayDefaults(c.PromptCache),
 	}
+}
+
+func promptCacheGatewayDefaults(cfg PromptCacheConfig) PromptCacheConfig {
+	if cfg.StickyTTL <= 0 || cfg.StickyTTL > 86400 {
+		cfg.StickyTTL = 600
+	}
+	if cfg.MinTokens <= 0 || cfg.MinTokens > 1000000 {
+		cfg.MinTokens = 1024
+	}
+	if cfg.AnthropicTTL != "1h" {
+		cfg.AnthropicTTL = "5m"
+	}
+	if cfg.CircuitFailures <= 0 || cfg.CircuitFailures > 100 {
+		cfg.CircuitFailures = 3
+	}
+	if cfg.ColdWaitMaxMS <= 0 {
+		cfg.ColdWait = false
+		cfg.ColdWaitMaxMS = 300
+	}
+	cfg.ColdWaitMaxMS = min(cfg.ColdWaitMaxMS, 500)
+	return cfg
 }
 
 func (c *Config) HasPublishedTuning() bool {
@@ -129,6 +152,9 @@ func (c *Config) PublishTuning(t GatewayTuning) {
 }
 
 func (t *GatewayTuning) Validate() error {
+	if err := validatePromptCacheConfig(t.PromptCache); err != nil {
+		return err
+	}
 	for _, v := range []struct {
 		name            string
 		value, min, max float64

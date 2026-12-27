@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestApplyCodexOAuthTransform_ToolContinuationPreservesInput(t *testing.T) {
@@ -1912,6 +1913,35 @@ func TestOpenAIRequestBodyImageGenerationToolNeedsNormalization_GPTImage2InputFi
 	body := []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2-codex","input_fidelity":"high"}]}`)
 
 	require.True(t, openAIRequestBodyImageGenerationToolNeedsNormalization(body))
+}
+
+func TestNormalizeOpenAIResponsesImageGenerationToolsRawPreservesUnrelatedBytes(t *testing.T) {
+	body := []byte(`{ "model" : "gpt-5.5", "input" : [ { "role" : "user", "content" : [ { "text" : "keep exact spacing" } ] } ], "tools" : [ { "type" : "function", "name" : "search", "parameters" : { "z" : 1, "a" : 2 } }, { "type" : "image_generation", "format" : " png ", "compression" : 72, "model" : "gpt-image-2-codex", "input_fidelity" : "high", "custom" : { "keep" : true } } ] }`)
+
+	normalized, changed, err := normalizeOpenAIResponsesImageGenerationToolsRaw(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, gjson.GetBytes(body, "input").Raw, gjson.GetBytes(normalized, "input").Raw)
+	require.Equal(t, gjson.GetBytes(body, "tools.0").Raw, gjson.GetBytes(normalized, "tools.0").Raw)
+	require.Equal(t, "png", gjson.GetBytes(normalized, "tools.1.output_format").String())
+	require.Equal(t, "72", gjson.GetBytes(normalized, "tools.1.output_compression").Raw)
+	require.False(t, gjson.GetBytes(normalized, "tools.1.format").Exists())
+	require.False(t, gjson.GetBytes(normalized, "tools.1.compression").Exists())
+	require.False(t, gjson.GetBytes(normalized, "tools.1.input_fidelity").Exists())
+	require.True(t, gjson.GetBytes(normalized, "tools.1.custom.keep").Bool())
+}
+
+func TestNormalizeOpenAIResponsesImageGenerationToolsRawPreservesExplicitOutputFields(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"image_generation","output_format":null,"output_compression":50,"format":"png","compression":90,"model":"gpt-image-1.5","input_fidelity":"high"}]}`)
+
+	normalized, changed, err := normalizeOpenAIResponsesImageGenerationToolsRaw(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "null", gjson.GetBytes(normalized, "tools.0.output_format").Raw)
+	require.Equal(t, "50", gjson.GetBytes(normalized, "tools.0.output_compression").Raw)
+	require.Equal(t, "high", gjson.GetBytes(normalized, "tools.0.input_fidelity").String())
+	require.False(t, gjson.GetBytes(normalized, "tools.0.format").Exists())
+	require.False(t, gjson.GetBytes(normalized, "tools.0.compression").Exists())
 }
 
 func TestApplyCodexOAuthTransform_ExtractsSystemMessages(t *testing.T) {

@@ -293,6 +293,28 @@ func TestNormalizeOpenAIResponseFormatSchemasBody_PreservesExistingTypeValues(t 
 	require.Equal(t, "array", gjson.GetBytes(normalized, "text.format.schema.properties.inferred.type").String())
 }
 
+func TestNormalizeOpenAIResponseFormatSchemasBody_PreservesUntouchedRequestBytes(t *testing.T) {
+	body := []byte(`{
+  "input": [{ "type": "message", "content": "  keep spacing  " }],
+  "messages": [{"role":"user","content":"keep"}],
+  "text": {"format": {"type": "json_schema", "schema": {"properties": {"value": {"type": "string", "uniqueItems": true}}, "minProperties": 1}}},
+  "metadata": { "raw": "<keep-this-byte-shape>", "number": 1.2300 }
+}`)
+
+	inputRaw := gjson.GetBytes(body, "input").Raw
+	messagesRaw := gjson.GetBytes(body, "messages").Raw
+	metadataRaw := gjson.GetBytes(body, "metadata").Raw
+	normalized, changed, err := normalizeOpenAIResponseFormatSchemasBody(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, inputRaw, gjson.GetBytes(normalized, "input").Raw)
+	require.Equal(t, messagesRaw, gjson.GetBytes(normalized, "messages").Raw)
+	require.Equal(t, metadataRaw, gjson.GetBytes(normalized, "metadata").Raw)
+	require.Equal(t, "object", gjson.GetBytes(normalized, "text.format.schema.type").String())
+	require.False(t, gjson.GetBytes(normalized, "text.format.schema.minProperties").Exists())
+	require.False(t, gjson.GetBytes(normalized, "text.format.schema.properties.value.uniqueItems").Exists())
+}
+
 func TestNormalizeOpenAIPassthroughOAuthBody_CompactRemovesUnsupportedUser(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","input":"hello","user":"user_123","metadata":{"user_id":"user_123"},"stream":true,"store":true}`)
 

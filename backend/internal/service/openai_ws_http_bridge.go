@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -644,6 +645,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
 				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
 			)
+		}
+		if c != nil && c.GetBool(openAIRelayCacheKeyInjected) && rejectedRelayCacheKey(resp.StatusCode, respBody) {
+			s.pauseRelayCacheKey(ctx, c, account.ID, upstreamReq.URL, body)
+			retryBody, retryErr := sjson.DeleteBytes(body, "prompt_cache_key")
+			if retryErr != nil {
+				return nil, fmt.Errorf("delete rejected websocket http bridge prompt cache key: %w", retryErr)
+			}
+			if rejectedFieldRetryState.budget.take() {
+				body = retryBody
+				payloadBytes = len(body)
+				rejectedFieldRetryState.remember(body)
+				continue
+			}
 		}
 		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody)
 		if retryErr != nil {

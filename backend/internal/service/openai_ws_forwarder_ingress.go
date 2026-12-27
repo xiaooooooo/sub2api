@@ -114,6 +114,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}()
 	}
+	ctx = withOpenAIWSPromptCacheState(ctx)
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	forceHTTPBridge := account.Platform == PlatformGrok ||
@@ -192,6 +193,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		payloadRaw               []byte
 		accountIdentitySourceRaw []byte
 		rawForHash               []byte
+		promptCachePolicyCtx     context.Context
 		promptCacheKey           string
 		previousResponseID       string
 		originalModel            string
@@ -245,6 +247,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if !gjson.ValidBytes(trimmed) {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
 		}
+		rawClientPayload := append([]byte(nil), trimmed...)
 		// 帧内重复字段会让这里 gjson 读到的首个值与后续重编码/上游读到的值分叉
 		// （GHSA-p3r4-jcm3-2hph），在读取任何字段之前拒绝。
 		if field, conflict := requestmodel.ConflictingField("application/json", trimmed); conflict {
@@ -394,9 +397,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				bridgeModified = true
 				logOpenAIWSModeInfo("ingress_ws_codex_image_tool_choice_auto account_id=%d", account.ID)
 			}
-			if normalizeOpenAIResponsesImageGenerationTools(payloadMap) {
-				bridgeModified = true
-			}
 			if applyCodexImageGenerationBridgeInstructions(payloadMap) {
 				bridgeModified = true
 				logOpenAIWSModeInfo("ingress_ws_codex_image_bridge_instructions_added account_id=%d", account.ID)
@@ -408,6 +408,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				normalized = rebuilt
 			}
+		}
+		if imageBody, imageChanged, imageErr := normalizeOpenAIResponsesImageGenerationToolsRaw(normalized); imageErr != nil {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", imageErr)
+		} else if imageChanged {
+			normalized = imageBody
 		}
 		requestModel := originalModel
 		if hooks != nil && hooks.MapRequestModel != nil {
@@ -505,7 +510,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		normalized = policyApplied
 		// Apply the HTTP prompt-cache normalization policy to every WebSocket turn.
-		normalized = preparePrompt(ctx, account, normalized, "openai")
+		promptCachePolicyCtx := openAIWSPromptCacheTurnContext(ctx, rawClientPayload)
+		normalized = preparePrompt(promptCachePolicyCtx, account, normalized, "openai")
 		promptCacheKey := strings.TrimSpace(gjson.GetBytes(normalized, "prompt_cache_key").String())
 		ingressSessionOriginalModel = originalModel
 
@@ -513,6 +519,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			payloadRaw:               normalized,
 			accountIdentitySourceRaw: accountIdentitySourceRaw,
 			rawForHash:               trimmed,
+			promptCachePolicyCtx:     promptCachePolicyCtx,
 			promptCacheKey:           promptCacheKey,
 			previousResponseID:       previousResponseID,
 			originalModel:            originalModel,
@@ -822,8 +829,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				reserve:  history.reserve,
 				disabled: !cacheTurn,
 			}
+			bridgeCtx := currentBridgePayload.promptCachePolicyCtx
+			if bridgeCtx == nil {
+				bridgeCtx = ctx
+			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
-				ctx,
+				bridgeCtx,
 				c,
 				account,
 				token,

@@ -107,6 +107,16 @@ func (s *OpenAIGatewayService) selectByAccountPriority(ctx context.Context, req 
 	}
 	var stickyID int64
 	router := promptRouting(ctx, req.GroupID)
+	if router != nil {
+		previousCapacityFallback := router.capacityFallback
+		previousAttempted := router.attempted
+		router.capacityFallback = false
+		router.attempted = nil
+		defer func() {
+			router.capacityFallback = previousCapacityFallback
+			router.attempted = previousAttempted
+		}()
+	}
 	groups := router.tiers(ctx, accountPriorityTiers(accounts), req.RequestedModel, req.ExcludedIDs)
 	if len(groups) == 0 && len(accounts) > 0 {
 		return nil, OpenAIAccountScheduleDecision{}, ErrNoAvailableAccounts
@@ -117,35 +127,64 @@ func (s *OpenAIGatewayService) selectByAccountPriority(ctx context.Context, req 
 	var waiting *AccountSelectionResult
 	var waitDecision, decision OpenAIAccountScheduleDecision
 	var lastErr error
-	for _, tier := range openAIPriorityGroups(groups, stickyID) {
-		if ctx.Err() != nil {
-			return nil, decision, ctx.Err()
-		}
-		selection, d, err := selectTier(context.WithValue(ctx, openAIAccountPriorityKey{}, &tier))
-		if !tier.multiple {
-			return selection, d, err
-		}
-		if err != nil {
-			if !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
-				return nil, d, err
+	passes := 1
+	if router != nil && router.primary.Domain != "" {
+		passes = 2
+	}
+	for pass := 0; pass < passes; pass++ {
+		if pass > 0 {
+			if waiting == nil {
+				break
 			}
-			if lastErr == nil || errors.Is(err, ErrNoAvailableCompactAccounts) {
-				lastErr, decision = err, d
+			router.capacityFallback = true
+			groups = router.tiers(ctx, accountPriorityTiers(accounts), req.RequestedModel, req.ExcludedIDs)
+		}
+		for _, tier := range openAIPriorityGroups(groups, stickyID) {
+			if ctx.Err() != nil {
+				return nil, decision, ctx.Err()
 			}
-			continue
-		}
-		if selection == nil || selection.Account == nil {
-			continue
-		}
-		selection.promotedStickyOwner = tier.promotedOwner(selection.Account.ID)
-		if tier.preserveBinding {
-			selection.preserveStickyBinding = true
-		}
-		if selection.Acquired || selection.WaitPlan == nil || d.Layer == openAIAccountScheduleLayerPreviousResponse {
-			return selection, d, nil
-		}
-		if waiting == nil {
-			waiting, waitDecision = selection, d
+			selection, d, err := selectTier(context.WithValue(ctx, openAIAccountPriorityKey{}, &tier))
+			if !tier.multiple {
+				if router != nil && err == nil && selection != nil && selection.Account != nil && !selection.Acquired && selection.WaitPlan != nil {
+					router.markAttempted(selection.Account.ID)
+					if waiting == nil {
+						waiting, waitDecision = selection, d
+					}
+					continue
+				}
+				return selection, d, err
+			}
+			if err != nil {
+				if !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
+					return nil, d, err
+				}
+				if lastErr == nil || errors.Is(err, ErrNoAvailableCompactAccounts) {
+					lastErr, decision = err, d
+				}
+				continue
+			}
+			if selection == nil || selection.Account == nil {
+				continue
+			}
+			if router != nil {
+				if tier.multiple {
+					for i := range tier.accounts {
+						router.markAttempted(tier.accounts[i].ID)
+					}
+				} else {
+					router.markAttempted(selection.Account.ID)
+				}
+			}
+			selection.promotedStickyOwner = tier.promotedOwner(selection.Account.ID)
+			if tier.preserveBinding {
+				selection.preserveStickyBinding = true
+			}
+			if selection.Acquired || selection.WaitPlan == nil || d.Layer == openAIAccountScheduleLayerPreviousResponse {
+				return selection, d, nil
+			}
+			if waiting == nil {
+				waiting, waitDecision = selection, d
+			}
 		}
 	}
 	if waiting != nil {

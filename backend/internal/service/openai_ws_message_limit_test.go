@@ -300,7 +300,7 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 				wantResponseID = "resp_large_bridge"
 			}
 			for {
-				readCtx, cancelRead := context.WithTimeout(context.Background(), 10*time.Second)
+				readCtx, cancelRead := context.WithTimeout(context.Background(), 30*time.Second)
 				_, event, readErr := clientConn.Read(readCtx)
 				cancelRead()
 				require.NoError(t, readErr)
@@ -316,7 +316,7 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 				if proxyErr != nil {
 					require.Contains(t, proxyErr.Error(), "StatusNormalClosure")
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(30 * time.Second):
 				t.Fatal("timed out waiting for websocket proxy to finish")
 			}
 

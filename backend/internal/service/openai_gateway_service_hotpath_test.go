@@ -1118,3 +1118,92 @@ func TestSanitizeEmptyBase64InputImagesInOpenAIBody(t *testing.T) {
 		]
 	}`, string(body))
 }
+
+func TestSanitizeEmptyBase64InputImagesInOpenAIBodyPreservesOtherFieldBytes(t *testing.T) {
+	body := []byte(`{ "model" : "gpt-5.4", "tools" : [ { "type" : "function", "function" : { "name" : "search", "parameters" : { "z" : 1, "a" : 2 } } } ], "messages" : [ { "role" : "user", "content" : "keep \\u0061s-is" } ], "input" : [ { "role" : "user", "content" : [ { "type" : "input_text", "text" : "Describe this" }, { "type" : "input_image", "image_url" : "data:image/png;base64,   " } ] } ], "prompt_cache_key" : "stable-session" }`)
+	beforeFields := map[string]string{
+		"model":            gjson.GetBytes(body, "model").Raw,
+		"tools":            gjson.GetBytes(body, "tools").Raw,
+		"messages":         gjson.GetBytes(body, "messages").Raw,
+		"prompt_cache_key": gjson.GetBytes(body, "prompt_cache_key").Raw,
+	}
+
+	sanitized, changed, err := sanitizeEmptyBase64InputImagesInOpenAIBody(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, string(sanitized), `data:image/png;base64,   `)
+	for path, before := range beforeFields {
+		require.Equal(t, before, gjson.GetBytes(sanitized, path).Raw, "field %s should keep its original JSON bytes", path)
+	}
+}
+
+func TestSanitizeEmptyBase64InputImagesInOpenAIBodyRemovesMultipleNestedAndTopLevelItems(t *testing.T) {
+	body := []byte(`{
+		"model":"gpt-5.4",
+		"tools":[{"type":"function","function":{"name":"search","parameters":{"b":2,"a":1}}}],
+		"input":[
+			{"role":"user","content":[
+				{"type":"input_image","image_url":"data:image/png;base64,"},
+				{"type":"input_image","image_url":"data:image/png;base64,   "}
+			]},
+			{"role":"user","content":[
+				{"type":"input_text","text":"keep this"},
+				{"type":"input_image","image_url":"data:image/png;base64,"},
+				{"type":"input_image","image_url":"data:image/png;base64,\t"},
+				{"type":"input_image","image_url":"data:image/png;base64,valid123"}
+			]},
+			{"type":"input_image","image_url":"data:image/png;base64,"},
+			{"role":"user","content":"keep the final input item"}
+		],
+		"prompt_cache_key":"sticky-key"
+	}`)
+	beforeTools := gjson.GetBytes(body, "tools").Raw
+	beforeCacheKey := gjson.GetBytes(body, "prompt_cache_key").Raw
+
+	sanitized, changed, err := sanitizeEmptyBase64InputImagesInOpenAIBody(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.JSONEq(t, `{
+		"model":"gpt-5.4",
+		"tools":[{"type":"function","function":{"name":"search","parameters":{"b":2,"a":1}}}],
+		"input":[
+			{"role":"user","content":[
+				{"type":"input_text","text":"keep this"},
+				{"type":"input_image","image_url":"data:image/png;base64,valid123"}
+			]},
+			{"role":"user","content":"keep the final input item"}
+		],
+		"prompt_cache_key":"sticky-key"
+	}`, string(sanitized))
+	require.Equal(t, beforeTools, gjson.GetBytes(sanitized, "tools").Raw)
+	require.Equal(t, beforeCacheKey, gjson.GetBytes(sanitized, "prompt_cache_key").Raw)
+}
+
+func TestSanitizeEmptyBase64InputImagesInOpenAIBodyUsesLastDuplicateInputValues(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "top-level input",
+			body: "{\"model\":\"gpt-5.4\",\"input\":[{\"role\":\"user\",\"content\":\"keep first value\"}],\"input\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,   \"}]}",
+		},
+		{
+			name: "content property",
+			body: "{\"model\":\"gpt-5.4\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"first value\"}],\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,\"}]}]}",
+		},
+		{
+			name: "type property",
+			body: "{\"model\":\"gpt-5.4\",\"input\":[{\"type\":\"input_text\",\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,\"}]}",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sanitized, changed, err := sanitizeEmptyBase64InputImagesInOpenAIBody([]byte(test.body))
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.JSONEq(t, "{\"model\":\"gpt-5.4\",\"input\":[]}", string(sanitized))
+		})
+	}
+}

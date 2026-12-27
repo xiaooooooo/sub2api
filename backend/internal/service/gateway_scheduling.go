@@ -247,7 +247,21 @@ func (s *GatewayService) selectGatewayPriority(ctx context.Context, req gatewayP
 	var channelRestricted bool
 	var selection *AccountSelectionResult
 	var selectionErr error
+	router := promptRouting(ctx, req.groupID)
+	if router != nil {
+		previousCapacityFallback := router.capacityFallback
+		previousAttempted := router.attempted
+		router.capacityFallback = false
+		router.attempted = nil
+		defer func() {
+			router.capacityFallback = previousCapacityFallback
+			router.attempted = previousAttempted
+		}()
+	}
 	try := func(acc *Account) bool {
+		if router != nil {
+			router.markAttempted(acc.ID)
+		}
 		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.Concurrency)
 		if err != nil || !result.Acquired {
 			if ctx.Err() != nil {
@@ -278,54 +292,69 @@ func (s *GatewayService) selectGatewayPriority(ctx context.Context, req gatewayP
 		return true
 	}
 
-	for _, tier := range promptRouting(ctx, req.groupID).tiers(ctx, accountPriorityTiers(accounts), req.model, req.excluded) {
-		// Prefer a compatible sticky account inside its own tier, before fetching load.
-		// If a model route points elsewhere in this tier, try that route first.
-		var sticky *Account
-		if req.sticky != nil && req.sticky.Priority == tier[0].Priority {
-			eligible, restricted := s.gatewayPriorityEligible(ctx, &req, req.sticky, true)
-			channelRestricted = channelRestricted || restricted
-			if eligible {
-				if len(req.routing) == 0 || req.routing[req.stickyID] {
-					if try(req.sticky) {
-						return selection, selectionErr
+	runTiers := func() bool {
+		for _, tier := range router.tiers(ctx, accountPriorityTiers(accounts), req.model, req.excluded) {
+			// Prefer a compatible sticky account inside its own tier, before fetching load.
+			// If a model route points elsewhere in this tier, try that route first.
+			var sticky *Account
+			if req.sticky != nil && req.sticky.Priority == tier[0].Priority {
+				eligible, restricted := s.gatewayPriorityEligible(ctx, &req, req.sticky, true)
+				channelRestricted = channelRestricted || restricted
+				if eligible {
+					if len(req.routing) == 0 || req.routing[req.stickyID] {
+						if try(req.sticky) {
+							return true
+						}
+					} else {
+						sticky = req.sticky
 					}
-				} else {
-					sticky = req.sticky
 				}
 			}
-		}
-		var routed []*Account
-		ordinary := make([]*Account, 0, len(tier))
-		for i := range tier {
-			acc := &tier[i]
-			if req.sticky != nil && acc.ID == req.stickyID {
-				continue
+			var routed []*Account
+			ordinary := make([]*Account, 0, len(tier))
+			for i := range tier {
+				acc := &tier[i]
+				if req.sticky != nil && acc.ID == req.stickyID {
+					continue
+				}
+				eligible, restricted := s.gatewayPriorityEligible(ctx, &req, acc, false)
+				channelRestricted = channelRestricted || restricted
+				if !eligible {
+					continue
+				}
+				if req.routing[acc.ID] {
+					routed = append(routed, acc)
+				} else {
+					ordinary = append(ordinary, acc)
+				}
 			}
-			eligible, restricted := s.gatewayPriorityEligible(ctx, &req, acc, false)
-			channelRestricted = channelRestricted || restricted
-			if !eligible {
-				continue
+			if s.tryGatewayPeers(ctx, routed, cfg, preferOAuth, true, try) {
+				return true
 			}
-			if req.routing[acc.ID] {
-				routed = append(routed, acc)
-			} else {
-				ordinary = append(ordinary, acc)
+			if sticky != nil && try(sticky) {
+				return true
+			}
+			if s.tryGatewayPeers(ctx, ordinary, cfg, preferOAuth, false, try) {
+				return true
+			}
+			// A successful lower tier is temporary. Do not update either the eager
+			// binding or the post-admission binding in the handler.
+			if len(waiting) > 0 {
+				preserveBinding = true
 			}
 		}
-		if s.tryGatewayPeers(ctx, routed, cfg, preferOAuth, true, try) {
+		return false
+	}
+	if runTiers() {
+		return selection, selectionErr
+	}
+	// Capacity fallback is independent from temporary 429 overflow. The original
+	// wait candidates remain the final queueing fallback, and the durable
+	// binding is untouched.
+	if router != nil && router.primary.Domain != "" && len(waiting) > 0 {
+		router.capacityFallback = true
+		if runTiers() {
 			return selection, selectionErr
-		}
-		if sticky != nil && try(sticky) {
-			return selection, selectionErr
-		}
-		if s.tryGatewayPeers(ctx, ordinary, cfg, preferOAuth, false, try) {
-			return selection, selectionErr
-		}
-		// A successful lower tier is temporary. Do not update either the eager
-		// binding or the post-admission binding in the handler.
-		if len(waiting) > 0 {
-			preserveBinding = true
 		}
 	}
 

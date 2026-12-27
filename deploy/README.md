@@ -300,21 +300,36 @@ upstream provider and channel support the fields being used. The main settings
 are under `prompt_cache` in `config.yaml` or the corresponding
 `PROMPT_CACHE_*` environment variables. `domain_routing`, `model_pinning`,
 `tools_sort`, `sticky_ttl`, `anthropic_auto`, and `openai_auto` control the
-routing and normalization features. OpenAI automatic `prompt_cache_key`
-injection also requires the channel feature allowlist
-`features_config.prompt_cache.openai_auto: true`. Anthropic automatic
+routing and normalization features. OpenAI official endpoints can use the
+global `openai_auto` setting. Third-party compatible endpoints also require
+`features_config.prompt_cache.openai_auto: true` at channel or group scope.
+The four Compose files in this directory pass these variables to the app
+container. See `.env.example` for the names and startup defaults.
+Anthropic automatic
 breakpoints are applied only when the request has no existing
 `cache_control` field and the configured token threshold is met.
+
+The admin interface exposes the master switch under System Settings →
+Feature Switches → OpenAI Gateway Optimization → Cache, Compression and
+Incremental Continuation. Saved gateway settings take precedence over startup
+configuration for new requests on the current instance. Turning the master
+switch off preserves its child settings. Protocol compatibility session keys
+and the separate automatic cache-key feature follow their existing policies.
 
 Channel overrides use `features_config.prompt_cache`. Group-specific values
 can be nested under `groups` with the group ID as the key. Group values take
 precedence over channel values, which take precedence over the global
-`prompt_cache` configuration. Supported overrides include `enabled`,
+`prompt_cache` configuration. The global `enabled` setting is the master
+switch. Channel and group settings can tune or disable the feature after the
+global switch is enabled. Supported overrides include `enabled`,
 `domain_routing`, `model_pinning`, `tools_sort`, `anthropic_auto`,
 `anthropic_ttl`, `openai_auto`, `overflow`, `circuit_failures`,
 `cold_anchor`, `cold_wait`, `cold_wait_max_ms`, `sticky_ttl`, `min_tokens`,
-`model_min_tokens`, and `metrics`. Setting `enabled: true` at channel or group
-scope can enable the feature while the global setting remains disabled.
+`model_min_tokens`, and `metrics`. The global Anthropic TTL is a preference.
+The one-hour TTL is applied only when the channel or group explicitly declares
+support with `anthropic_ttl: "1h"` or `supports_1h: true`. A group-level
+`supports_1h: false` overrides the channel declaration. Bedrock Claude also
+requires a model version that supports the one-hour cache.
 
 Set `accounts.extra.cache_domain` to the provider organization, project, or
 region that shares a cache. An empty value falls back to the account ID. The
@@ -342,9 +357,12 @@ For shared routing across application replicas, use the same Redis instance and
 key prefix. If Redis is unavailable, the process-local sharded LRU is a bounded
 fallback and bindings are not guaranteed to remain consistent across replicas.
 
-When Nginx or EdgeOne is in front of the API, preserve `session_id`,
-`x-claude-session-id`, and `prompt_cache_key` headers. Nginx requires
-`underscores_in_headers on;`. Keep SSE responses unbuffered with
+When Nginx or EdgeOne is in front of the API, preserve the `session_id` and
+`x-claude-session-id` request headers. Nginx requires `underscores_in_headers on;`
+so it accepts the underscore in `session_id`.
+OpenAI `prompt_cache_key` and `prompt_cache_retention` are JSON request-body
+fields, not HTTP headers.
+Keep SSE responses unbuffered with
 `proxy_buffering off`, `proxy_cache off`, `gzip off`, and
 `X-Accel-Buffering: no` from the application. EdgeOne may serve browser traffic
 while API clients bypass it, but the API hostname used by those clients must

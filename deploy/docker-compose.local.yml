@@ -119,6 +119,25 @@ services:
       - TOTP_ENCRYPTION_KEY=${TOTP_ENCRYPTION_KEY:-}
 
       # =======================================================================
+      # Prompt Cache startup defaults (System Settings can override these)
+      # =======================================================================
+      - PROMPT_CACHE_ENABLED=${PROMPT_CACHE_ENABLED:-false}
+      - PROMPT_CACHE_DOMAIN_ROUTING=${PROMPT_CACHE_DOMAIN_ROUTING:-true}
+      - PROMPT_CACHE_MODEL_PINNING=${PROMPT_CACHE_MODEL_PINNING:-true}
+      - PROMPT_CACHE_TOOLS_SORT=${PROMPT_CACHE_TOOLS_SORT:-true}
+      - PROMPT_CACHE_STICKY_TTL=${PROMPT_CACHE_STICKY_TTL:-600}
+      - PROMPT_CACHE_ANTHROPIC_AUTO=${PROMPT_CACHE_ANTHROPIC_AUTO:-true}
+      - PROMPT_CACHE_MIN_TOKENS=${PROMPT_CACHE_MIN_TOKENS:-1024}
+      - PROMPT_CACHE_ANTHROPIC_TTL=${PROMPT_CACHE_ANTHROPIC_TTL:-5m}
+      - PROMPT_CACHE_OPENAI_AUTO=${PROMPT_CACHE_OPENAI_AUTO:-true}
+      - PROMPT_CACHE_OVERFLOW=${PROMPT_CACHE_OVERFLOW:-true}
+      - PROMPT_CACHE_CIRCUIT_FAILURES=${PROMPT_CACHE_CIRCUIT_FAILURES:-3}
+      - PROMPT_CACHE_COLD_ANCHOR=${PROMPT_CACHE_COLD_ANCHOR:-true}
+      - PROMPT_CACHE_COLD_WAIT=${PROMPT_CACHE_COLD_WAIT:-false}
+      - PROMPT_CACHE_COLD_WAIT_MAX_MS=${PROMPT_CACHE_COLD_WAIT_MAX_MS:-300}
+      - PROMPT_CACHE_METRICS=${PROMPT_CACHE_METRICS:-true}
+
+      # =======================================================================
       # Timezone Configuration
       # This affects ALL time operations in the application:
       # - Database timestamps

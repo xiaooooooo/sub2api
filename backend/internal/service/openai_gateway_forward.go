@@ -544,10 +544,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Set /responses image_generation tool_choice=auto for Codex client")
 		}
-		if normalizeOpenAIResponsesImageGenerationTools(decoded) {
-			markDecodedModified()
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
-		}
 		if normalizeOpenAIResponsesImageOnlyModel(decoded) {
 			markDecodedModified()
 			if model, ok := decoded["model"].(string); ok {
@@ -767,12 +763,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		markPatchDelete("previous_response_id")
 	}
 	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {
-		decoded, decodeErr := ensureReqBody()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		if sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(decoded) {
-			markDecodedModified()
+		if reqBody != nil && requestView.patchesDisabled && bodyModified {
+			// Preserve already-staged map edits. This path has already opted into
+			// full body serialization, so sanitize the same decoded request.
+			sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(reqBody)
+		} else {
+			if err := flushPatches(); err != nil {
+				return nil, err
+			}
+			sanitizedBody, changed, sanitizeErr := sanitizeEmptyBase64InputImagesInOpenAIBody(body)
+			if sanitizeErr != nil {
+				return nil, sanitizeErr
+			}
+			if changed {
+				body = sanitizedBody
+				requestView = newOpenAIRequestView(body)
+				reqBody = nil
+			}
 		}
 	}
 
@@ -850,6 +857,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			requestView = newOpenAIRequestView(body)
 		}
+	}
+	if normalizedImageBody, imageBodyChanged, imageNormalizeErr := normalizeOpenAIResponsesImageGenerationToolsRaw(body); imageNormalizeErr != nil {
+		return nil, fmt.Errorf("normalize image_generation tool request: %w", imageNormalizeErr)
+	} else if imageBodyChanged {
+		body = normalizedImageBody
+		requestView = newOpenAIRequestView(body)
+		reqBody = nil
 	}
 	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
@@ -1309,7 +1323,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					timing.cacheKeyRejected = true
 				}
 				if c.GetBool(openAIRelayCacheKeyInjected) {
-					s.pauseRelayCacheKey(account.ID, upstreamReq.URL, body)
+					s.pauseRelayCacheKey(ctx, c, account.ID, upstreamReq.URL, body)
 					if rejectedFieldRetryState.budget.take() {
 						skipRelayCacheKey = true
 						continue
@@ -1637,7 +1651,7 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, 
 		return nil, err
 	}
 
-	body, relayID := s.relaySession(c, account, targetURL, body, skipRelayCacheKey)
+	body, relayID := s.relaySession(ctx, c, account, targetURL, body, skipRelayCacheKey)
 	body = s.continuationBody(c, account, targetURL, body)
 	if cacheProbe != nil {
 		cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)

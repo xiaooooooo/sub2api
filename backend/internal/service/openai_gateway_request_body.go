@@ -2109,21 +2109,41 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	textFormat := strings.TrimSpace(gjson.GetBytes(body, "text.format.type").String())
-	responseFormat := strings.TrimSpace(gjson.GetBytes(body, "response_format.type").String())
-	if textFormat != "json_schema" && responseFormat != "json_schema" {
+	var edits []jsonSpanEdit
+	for _, formatPath := range []string{"text.format", "response_format"} {
+		format := gjson.GetBytes(body, formatPath)
+		if !format.IsObject() || strings.TrimSpace(format.Get("type").String()) != "json_schema" {
+			continue
+		}
+		for _, schemaPath := range []string{formatPath + ".schema", formatPath + ".json_schema.schema"} {
+			target := gjson.GetBytes(body, schemaPath)
+			if !target.IsObject() {
+				continue
+			}
+			var schema map[string]any
+			if err := decodeOpenAIJSONUseNumber([]byte(target.Raw), &schema); err != nil {
+				return body, false, fmt.Errorf("normalize responses schema at %s: %w", schemaPath, err)
+			}
+			if !normalizeOpenAIResponseJSONSchema(schema) {
+				continue
+			}
+			normalizedSchema, err := json.Marshal(schema)
+			if err != nil {
+				return body, false, fmt.Errorf("serialize normalized responses schema at %s: %w", schemaPath, err)
+			}
+			edit, ok := newJSONSpanEdit(target, string(normalizedSchema))
+			if !ok {
+				return body, false, fmt.Errorf("locate responses schema at %s", schemaPath)
+			}
+			edits = append(edits, edit)
+		}
+	}
+	if len(edits) == 0 {
 		return body, false, nil
 	}
-	var reqBody map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
-		return body, false, fmt.Errorf("normalize responses schema body: %w", err)
-	}
-	if !normalizeOpenAIResponseFormatSchemas(reqBody) {
-		return body, false, nil
-	}
-	normalized, err := json.Marshal(reqBody)
-	if err != nil {
-		return body, false, fmt.Errorf("serialize normalized responses schema body: %w", err)
+	normalized, ok := applyJSONSpanEdits(body, edits)
+	if !ok {
+		return body, false, fmt.Errorf("apply normalized responses schema edits")
 	}
 	return normalized, true, nil
 }
@@ -2275,19 +2295,11 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		normalized = schemaBody
 		changed = true
 	}
-	if openAIRequestBodyImageGenerationToolNeedsNormalization(normalized) {
-		var reqBody map[string]any
-		if err := json.Unmarshal(normalized, &reqBody); err != nil {
-			return body, false, fmt.Errorf("normalize websocket image tool body: %w", err)
-		}
-		if normalizeOpenAIResponsesImageGenerationTools(reqBody) {
-			next, err := json.Marshal(reqBody)
-			if err != nil {
-				return body, false, fmt.Errorf("serialize normalized websocket image tool body: %w", err)
-			}
-			normalized = next
-			changed = true
-		}
+	if imageBody, imageChanged, imageErr := normalizeOpenAIResponsesImageGenerationToolsRaw(normalized); imageErr != nil {
+		return body, false, fmt.Errorf("normalize websocket image tool body: %w", imageErr)
+	} else if imageChanged {
+		normalized = imageBody
+		changed = true
 	}
 	if account != nil {
 		if schemaBody, schemaChanged, err := sanitizeOpenAIResponsesToolSchemasForPlatform(normalized, account.Platform); err != nil {
@@ -3254,7 +3266,14 @@ func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
 	if len(body) == 0 || !openAIRequestBodyMayContainEmptyBase64DataURI(body) || !openAIRequestBodyMayContainInputImageToken(body) {
 		return false
 	}
-	input := parseRawJSONView(body).Get("input")
+	root := parseRawJSONView(body)
+	if openAIInputHasDuplicateObjectKeys(root) {
+		// The legacy JSON decoder keeps the last duplicate input key. Route these
+		// uncommon payloads through the same decoder instead of letting GJSON's
+		// first-key lookup skip an empty image in the effective input value.
+		return true
+	}
+	input := root.Get("input")
 	if !input.Exists() {
 		return false
 	}
@@ -3381,7 +3400,127 @@ func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, erro
 	if !openAIRequestBodyMayContainEmptyBase64InputImage(body) {
 		return body, false, nil
 	}
+	if openAIInputHasDuplicateObjectKeys(parseRawJSONView(body)) {
+		return sanitizeEmptyBase64InputImagesInOpenAIBodyDecoded(body)
+	}
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return body, false, nil
+	}
 
+	var (
+		topLevelDeletes []int
+		contentDeletes  = make(map[int][]int)
+	)
+	input.ForEach(func(index, item gjson.Result) bool {
+		inputIndex := int(index.Num)
+		if isEmptyBase64OpenAIInputImage(item) {
+			topLevelDeletes = append(topLevelDeletes, inputIndex)
+			return true
+		}
+
+		content := item.Get("content")
+		if !content.IsArray() {
+			return true
+		}
+
+		var (
+			contentIndex  int
+			deleteIndexes []int
+		)
+		content.ForEach(func(_, part gjson.Result) bool {
+			if isEmptyBase64OpenAIInputImage(part) {
+				deleteIndexes = append(deleteIndexes, contentIndex)
+			}
+			contentIndex++
+			return true
+		})
+		if len(deleteIndexes) == 0 {
+			return true
+		}
+		if contentIndex == len(deleteIndexes) {
+			topLevelDeletes = append(topLevelDeletes, inputIndex)
+			return true
+		}
+		contentDeletes[inputIndex] = deleteIndexes
+		return true
+	})
+	if len(topLevelDeletes) == 0 && len(contentDeletes) == 0 {
+		return body, false, nil
+	}
+
+	for inputIndex, indexes := range contentDeletes {
+		for i := len(indexes) - 1; i >= 0; i-- {
+			path := fmt.Sprintf("input.%d.content.%d", inputIndex, indexes[i])
+			next, err := sjson.DeleteBytes(body, path)
+			if err != nil {
+				return body, false, fmt.Errorf("remove empty base64 input image at %s: %w", path, err)
+			}
+			body = next
+		}
+	}
+	for i := len(topLevelDeletes) - 1; i >= 0; i-- {
+		path := fmt.Sprintf("input.%d", topLevelDeletes[i])
+		next, err := sjson.DeleteBytes(body, path)
+		if err != nil {
+			return body, false, fmt.Errorf("remove empty base64 input image at %s: %w", path, err)
+		}
+		body = next
+	}
+	return body, true, nil
+}
+
+func openAIInputHasDuplicateObjectKeys(root gjson.Result) bool {
+	if !root.IsObject() {
+		return false
+	}
+
+	seenInput := false
+	duplicate := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.Str != "input" {
+			return true
+		}
+		if seenInput || openAIJSONValueHasDuplicateObjectKeys(value) {
+			duplicate = true
+			return false
+		}
+		seenInput = true
+		return true
+	})
+	return duplicate
+}
+
+func openAIJSONValueHasDuplicateObjectKeys(value gjson.Result) bool {
+	if value.IsObject() {
+		if hasDuplicateJSONObjectKeys(value) {
+			return true
+		}
+		duplicate := false
+		value.ForEach(func(_, child gjson.Result) bool {
+			if openAIJSONValueHasDuplicateObjectKeys(child) {
+				duplicate = true
+				return false
+			}
+			return true
+		})
+		return duplicate
+	}
+	if value.IsArray() {
+		duplicate := false
+		value.ForEach(func(_, child gjson.Result) bool {
+			if openAIJSONValueHasDuplicateObjectKeys(child) {
+				duplicate = true
+				return false
+			}
+			return true
+		})
+		return duplicate
+	}
+	return false
+}
+
+func sanitizeEmptyBase64InputImagesInOpenAIBodyDecoded(body []byte) ([]byte, bool, error) {
 	var reqBody map[string]any
 	if err := json.Unmarshal(body, &reqBody); err != nil {
 		return body, false, fmt.Errorf("sanitize request body: %w", err)
@@ -3394,6 +3533,39 @@ func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, erro
 		return body, false, fmt.Errorf("serialize sanitized request body: %w", err)
 	}
 	return normalized, true, nil
+}
+
+func isEmptyBase64OpenAIInputImage(item gjson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+
+	var (
+		typeValue string
+		imageURL  string
+		seenType  bool
+		seenURL   bool
+	)
+	item.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "type":
+			if !seenType {
+				seenType = true
+				if value.Type == gjson.String {
+					typeValue = value.Str
+				}
+			}
+		case "image_url":
+			if !seenURL {
+				seenURL = true
+				if value.Type == gjson.String {
+					imageURL = value.Str
+				}
+			}
+		}
+		return !seenType || !seenURL
+	})
+	return strings.TrimSpace(typeValue) == "input_image" && isEmptyBase64DataURI(imageURL)
 }
 
 func sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(reqBody map[string]any) bool {

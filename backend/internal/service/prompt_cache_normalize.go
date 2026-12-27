@@ -13,21 +13,23 @@ import (
 
 // Only move entire raw tool definitions. Arrays with unnamed, ambiguous or
 // provider-specific ordered elements are passed through intact.
-func sortedPromptTools(body []byte) ([]byte, bool) {
-	tools := parseRawJSONView(body).Get("tools")
-	if !tools.IsArray() {
-		return body, false
+func appendSortedPromptEdits(edits []jsonSpanEdit, items gjson.Result, namePaths ...string) []jsonSpanEdit {
+	if !items.IsArray() {
+		return edits
 	}
 	type tool struct{ name, raw string }
 	var list []tool
 	ordered := true
 	valid := true
-	tools.ForEach(func(_, v gjson.Result) bool {
-		name := v.Get("function.name").String()
-		if name == "" {
-			name = v.Get("name").String()
+	items.ForEach(func(_, v gjson.Result) bool {
+		name := ""
+		for _, path := range namePaths {
+			name = v.Get(path).Str
+			if name != "" {
+				break
+			}
 		}
-		if name == "" || !v.IsObject() {
+		if name == "" || !v.IsObject() || v.Index <= 0 {
 			valid = false
 			return false
 		}
@@ -38,21 +40,48 @@ func sortedPromptTools(body []byte) ([]byte, bool) {
 		return true
 	})
 	if ordered || !valid {
-		return body, false
+		return edits
 	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].name < list[j].name })
 	// Preserve separator whitespace as well as the bytes inside every tool.
-	out := make([]byte, 0, len(body))
-	offset := 0
 	i := 0
-	tools.ForEach(func(_, v gjson.Result) bool {
-		out = append(out, body[offset:v.Index]...)
-		out = append(out, list[i].raw...)
-		offset = v.Index + len(v.Raw)
+	items.ForEach(func(_, v gjson.Result) bool {
+		if v.Raw != list[i].raw {
+			if edit, ok := newJSONSpanEdit(v, list[i].raw); ok {
+				edits = append(edits, edit)
+			}
+		}
 		i++
 		return true
 	})
-	return append(out, body[offset:]...), true
+	return edits
+}
+
+func sortPromptToolArrays(body []byte, gemini bool) ([]byte, bool) {
+	tools := parseRawJSONView(body).Get("tools")
+	if !tools.IsArray() {
+		return body, false
+	}
+	var edits []jsonSpanEdit
+	if gemini {
+		// Keep built-in tools and declaration groups in their original positions.
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			for _, field := range []string{"functionDeclarations", "function_declarations"} {
+				edits = appendSortedPromptEdits(edits, tool.Get(field), "name")
+			}
+			return true
+		})
+	} else {
+		edits = appendSortedPromptEdits(edits, tools, "function.name", "name")
+	}
+	if len(edits) == 0 {
+		return body, false
+	}
+	updated, ok := applyJSONSpanEdits(body, edits)
+	if !ok {
+		return body, false
+	}
+	return updated, true
 }
 
 func promptFieldPresent(body []byte, key string) bool {
@@ -115,7 +144,7 @@ func promptPrefix(body []byte, user, model string, sortTools bool) (string, stri
 	tools := root.Get("tools")
 	if sortTools && tools.IsArray() {
 		// Sorting just the array avoids copying a 100K-token message tail.
-		sorted, changed := sortedPromptTools([]byte(`{"tools":` + tools.Raw + `}`))
+		sorted, changed := sortPromptToolArrays([]byte(`{"tools":`+tools.Raw+`}`), root.Get("contents").IsArray())
 		if changed {
 			tools = parseRawJSONView(sorted).Get("tools")
 		}

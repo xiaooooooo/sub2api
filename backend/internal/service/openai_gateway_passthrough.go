@@ -404,10 +404,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// Peek only to identify an invalid task. Restore the body so the existing
 			// passthrough error handling sees the same response after recovery fails.
 			probeBody := s.readUpstreamErrorBody(resp)
-			if timing != nil && rejectedRelayCacheKey(resp.StatusCode, probeBody) {
-				timing.cacheKeyRejected = true
-			}
 			_ = resp.Body.Close()
+			if rejectedRelayCacheKey(resp.StatusCode, probeBody) {
+				if timing != nil {
+					timing.cacheKeyRejected = true
+				}
+				if c.GetBool(openAIRelayCacheKeyInjected) {
+					s.pauseRelayCacheKey(ctx, c, account.ID, upstreamReq.URL, body)
+					if rejectedFieldRetryState.budget.take() {
+						continue
+					}
+				}
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, probeBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize passthrough rejected Responses field retry body: %w", retryErr)
@@ -614,9 +622,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 		return nil, normalizeErr
 	}
-	body = preparePrompt(ctx, account, body, "openai")
+	if !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+		body = preparePrompt(ctx, account, body, "openai")
+	}
 
-	body, relayID := s.relaySession(c, account, targetURL, body, true)
+	body, relayID := s.relaySession(ctx, c, account, targetURL, body, true)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

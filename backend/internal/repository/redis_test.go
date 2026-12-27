@@ -34,6 +34,7 @@ func TestBuildRedisOptions(t *testing.T) {
 	require.Equal(t, 4*time.Second, opts.WriteTimeout)
 	require.Equal(t, 100, opts.PoolSize)
 	require.Equal(t, 10, opts.MinIdleConns)
+	require.True(t, opts.ContextTimeoutEnabled)
 	require.Nil(t, opts.TLSConfig)
 
 	// Test case with TLS enabled

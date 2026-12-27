@@ -53,7 +53,24 @@ async function setup(transport: string[] = []) {
     error_percent: 1,
     sample_seconds: 1,
     overload: false,
-    overload_seconds: 1
+    overload_seconds: 1,
+    prompt_cache: {
+      enabled: false,
+      domain_routing: false,
+      model_pinning: false,
+      tools_sort: false,
+      anthropic_auto: false,
+      openai_auto: false,
+      overflow: false,
+      cold_anchor: false,
+      cold_wait: false,
+      metrics: false,
+      sticky_ttl: 600,
+      min_tokens: 1024,
+      circuit_failures: 3,
+      cold_wait_max_ms: 300,
+      anthropic_ttl: '5m',
+    }
   }
   api.get.mockResolvedValue({ data: { version: 0, values, defaults: values } })
   api.list.mockResolvedValue(page(['https://second.example.com/v1']))
@@ -70,8 +87,73 @@ async function setup(transport: string[] = []) {
     if (!match) throw new Error('Missing button ' + name)
     return match
   }
-  return { wrapper, values, open, button }
+  return { wrapper, values, open, button, i18n }
 }
+
+it('preserves Prompt Cache child settings across disabling, saving and reloading the master switch', async () => {
+  const { wrapper, values, button, i18n } = await setup()
+  let version = 0
+  api.put.mockImplementation((_url, body) => ({ data: { ...body, version: ++version, defaults: values } }))
+  await wrapper.get('#prompt_cache_enabled').trigger('click')
+  for (const key of ['domain_routing', 'model_pinning', 'tools_sort', 'anthropic_auto', 'openai_auto', 'metrics']) {
+    await wrapper.get('#prompt_cache_' + key).trigger('click')
+  }
+  await wrapper.get('#prompt_cache_sticky_ttl').setValue('3600')
+  await wrapper.get('#prompt_cache_min_tokens').setValue('2048')
+  await wrapper.get('#prompt_cache_circuit_failures').setValue('5')
+  await wrapper.get('#prompt_cache_cold_wait_max_ms').setValue('450')
+  await wrapper.get('#prompt_cache_anthropic_ttl').setValue('1h')
+  const enabled = {
+    ...values.prompt_cache, enabled: true, domain_routing: true, model_pinning: true,
+    tools_sort: true, anthropic_auto: true, openai_auto: true, metrics: true,
+    sticky_ttl: 3600, min_tokens: 2048, circuit_failures: 5, cold_wait_max_ms: 450, anthropic_ttl: '1h',
+  }
+  await button('保存网关设置').trigger('click')
+  await flushPromises()
+  expect(api.put).toHaveBeenLastCalledWith('/admin/settings/gateway-tuning', {
+    version: 0, values: { ...values, prompt_cache: enabled },
+  })
+
+  await wrapper.get('#prompt_cache_enabled').trigger('click')
+  await button('保存网关设置').trigger('click')
+  await flushPromises()
+  const disabledValues = { ...values, prompt_cache: { ...enabled, enabled: false } }
+  expect(api.put).toHaveBeenLastCalledWith('/admin/settings/gateway-tuning', { version: 1, values: disabledValues })
+  wrapper.unmount()
+
+  api.get.mockResolvedValue({ data: { version: 2, values: disabledValues, defaults: values } })
+  const reloaded = mount(GatewayTuning, { global: { plugins: [i18n], stubs: { RouterLink: true } } })
+  await flushPromises()
+  expect(reloaded.get('#prompt_cache_enabled').attributes('aria-checked')).toBe('false')
+  expect(reloaded.get('#prompt_cache_openai_auto').attributes('aria-checked')).toBe('true')
+  expect(reloaded.get<HTMLInputElement>('#prompt_cache_sticky_ttl').element.value).toBe('3600')
+  expect(reloaded.get<HTMLSelectElement>('#prompt_cache_anthropic_ttl').element.value).toBe('1h')
+  expect(reloaded.get('button.btn-primary').attributes('disabled')).toBeDefined()
+  await reloaded.get('#prompt_cache_enabled').trigger('click')
+  await reloaded.get('button.btn-primary').trigger('click')
+  await flushPromises()
+  expect(api.put).toHaveBeenLastCalledWith('/admin/settings/gateway-tuning', {
+    version: 2, values: { ...values, prompt_cache: enabled },
+  })
+  reloaded.unmount()
+})
+
+it.each([
+  ['sticky_ttl', '0'],
+  ['sticky_ttl', '86401'],
+  ['min_tokens', '1000001'],
+  ['circuit_failures', '0'],
+  ['cold_wait_max_ms', '501'],
+  ['cold_wait_max_ms', '1.5'],
+])('rejects an invalid Prompt Cache value for %s=%s', async (key, value) => {
+  const { wrapper, button } = await setup()
+  await wrapper.get('#prompt_cache_' + key).setValue(value)
+  await button('保存网关设置').trigger('click')
+  await flushPromises()
+  expect(api.put).not.toHaveBeenCalled()
+  expect(app.showError).toHaveBeenCalledOnce()
+  wrapper.unmount()
+})
 
 it('retains the per-key limit and host rules across switches and saves only edits', async () => {
   const { wrapper, values, open, button } = await setup()

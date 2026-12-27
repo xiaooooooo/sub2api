@@ -160,12 +160,15 @@ func (p *promptRequest) coldStart(ctx context.Context) {
 	if !p.cfg.ColdWait || p.primary.Domain == "" || p.cfg.ColdWaitMaxMS <= 0 {
 		return
 	}
+	maxWait := time.Duration(min(p.cfg.ColdWaitMaxMS, 500)) * time.Millisecond
+	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
 	key := promptHash(p.primary.wire(), p.prefix)
 	if store, ok := p.store.(PromptColdStartStore); ok {
 		owner, err := newPromptColdStartOwner()
 		if err == nil {
 			lease := 30 * time.Second
-			acquired, acquireErr := store.AcquirePromptColdStart(ctx, key, owner, lease)
+			acquired, acquireErr := store.AcquirePromptColdStart(waitCtx, key, owner, lease)
 			if acquireErr == nil {
 				if acquired {
 					p.release = sync.OnceFunc(func() {
@@ -175,17 +178,23 @@ func (p *promptRequest) coldStart(ctx context.Context) {
 					})
 					return
 				}
-				p.waitForPromptColdStart(ctx, store, key)
+				p.waitForPromptColdStart(waitCtx, store, key, maxWait)
 				return
 			}
 		}
 	}
-	p.coldStartLocal(ctx, key)
+	p.coldStartLocal(waitCtx, key)
 }
 
-func (p *promptRequest) waitForPromptColdStart(ctx context.Context, store PromptColdStartStore, key string) {
-	maxWait := time.Duration(min(p.cfg.ColdWaitMaxMS, 500)) * time.Millisecond
-	timer := time.NewTimer(maxWait)
+func (p *promptRequest) waitForPromptColdStart(ctx context.Context, store PromptColdStartStore, key string, maxWait time.Duration) {
+	remaining := maxWait
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining = time.Until(deadline)
+	}
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()

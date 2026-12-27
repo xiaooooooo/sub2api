@@ -49,6 +49,16 @@ func promptRouting(ctx context.Context, group *int64) *promptRequest {
 	return p
 }
 
+func (p *promptRequest) markAttempted(id int64) {
+	if p == nil || id <= 0 {
+		return
+	}
+	if p.attempted == nil {
+		p.attempted = make(map[int64]struct{})
+	}
+	p.attempted[id] = struct{}{}
+}
+
 // The scheduler still decides eligibility, concurrency, weights and queueing.
 // Partition only within an existing priority, never promote a lower tier.
 func (p *promptRequest) tiers(ctx context.Context, groups [][]Account, model string, excluded map[int64]struct{}) [][]Account {
@@ -105,17 +115,37 @@ func (p *promptRequest) tiers(ctx context.Context, groups [][]Account, model str
 		return groups
 	}
 	if len(p.members) == 0 {
-		for id, b := range targets {
-			if p.matches(b) {
-				p.members = append(p.members, id)
+		for _, group := range groups {
+			for i := range group {
+				a := &group[i]
+				if _, skip := excluded[a.ID]; skip || !a.IsModelSupported(p.model) {
+					continue
+				}
+				if p.matches(targets[a.ID]) {
+					p.members = append(p.members, a.ID)
+				}
 			}
 		}
 	}
 	domainRateLimited := len(p.members) > 0
 	for _, id := range p.members {
-		if _, rateLimited := p.rateLimited[id]; !rateLimited {
+		if _, rateLimited := p.retryableFailures[id]; !rateLimited {
 			domainRateLimited = false
 			break
+		}
+	}
+	boundPriority, boundPrioritySet := 0, false
+	boundPresent := false
+	for _, group := range groups {
+		for i := range group {
+			a := &group[i]
+			if !a.IsModelSupported(p.model) || !p.matches(targets[a.ID]) {
+				continue
+			}
+			boundPresent = true
+			if !boundPrioritySet || a.Priority < boundPriority {
+				boundPriority, boundPrioritySet = a.Priority, true
+			}
 		}
 	}
 	var result [][]Account
@@ -123,7 +153,22 @@ func (p *promptRequest) tiers(ctx context.Context, groups [][]Account, model str
 		var home, other []Account
 		for i := range group {
 			a := &group[i]
+			if _, skip := excluded[a.ID]; skip || !a.IsModelSupported(p.model) {
+				continue
+			}
+			if p.capacityFallback {
+				if _, tried := p.attempted[a.ID]; tried {
+					continue
+				}
+			}
 			b := targets[a.ID]
+			// Account priority outranks a stale lower-priority cache binding.
+			// Keep the lower-domain binding intact so it remains the fallback when
+			// the higher-priority tier is unavailable.
+			if boundPrioritySet && a.Priority < boundPriority {
+				home = append(home, *a)
+				continue
+			}
 			if p.matches(b) {
 				home = append(home, *a)
 				continue
@@ -133,10 +178,13 @@ func (p *promptRequest) tiers(ctx context.Context, groups [][]Account, model str
 			if b.Scope == p.primary.Scope && b.Domain == p.primary.Domain && !p.tripped {
 				continue
 			}
-			if (p.cfg.Overflow && domainRateLimited) || p.tripped || p.binding.Domain == "" {
+			if (p.cfg.Overflow && (domainRateLimited || !boundPresent)) || p.capacityFallback || p.transientFailure || p.tripped {
 				other = append(other, *a)
 			}
 		}
+		// Keep the bound cache domain ahead of same-priority fallback domains.
+		// They must remain separate scheduler passes so load ranking cannot pick
+		// a lower-affinity domain while a home-domain account still has capacity.
 		if len(home) > 0 {
 			result = append(result, home)
 		}
@@ -243,8 +291,8 @@ func FinishPromptAttempt(ctx context.Context, a *Account, result any, err error)
 	if p == nil || !promptAccount(a) {
 		return
 	}
-	defer func() { p.metrics = PromptCacheMetrics{} }()
 	target := promptTarget(a, p.model)
+	m := p.takePromptMetrics()
 	if err != nil {
 		var upstream *UpstreamFailoverError
 		var timeout net.Error
@@ -252,22 +300,27 @@ func FinishPromptAttempt(ctx context.Context, a *Account, result any, err error)
 		if errors.As(err, &upstream) {
 			status := upstream.StatusCode
 			hard = status == 401 || status == 403 || status >= 500 && status <= 599
+			if status >= 500 && status <= 599 && p.loaded && p.matches(target) {
+				p.transientFailure = true
+			}
 			if status == 429 && p.loaded {
 				upstream.RetryableOnSameAccount = false
 				if p.matches(target) {
-					if p.rateLimited == nil {
-						p.rateLimited = make(map[int64]struct{})
+					if p.retryableFailures == nil {
+						p.retryableFailures = make(map[int64]struct{})
 					}
-					p.rateLimited[a.ID] = struct{}{}
+					p.retryableFailures[a.ID] = struct{}{}
 				}
 			}
+		}
+		if errors.As(err, &timeout) && timeout.Timeout() && ctx.Err() == nil && p.loaded && p.matches(target) {
+			p.transientFailure = true
 		}
 		if p.loaded && p.matches(target) {
 			p.tripped = p.outcome(ctx, a.ID, hard)
 		}
 		return
 	}
-	m := p.metrics
 	m.CacheDomain = target.Domain
 	m.ResolvedModel = target.Model
 	var dest **PromptCacheMetrics

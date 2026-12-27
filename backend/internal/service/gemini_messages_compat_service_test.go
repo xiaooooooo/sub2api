@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type geminiCompatHTTPUpstreamStub struct {
@@ -1096,6 +1097,29 @@ func TestEnsureGeminiFunctionCallThoughtSignatures_InsertsWhenMissing(t *testing
 	if !strings.Contains(s, "\"thoughtSignature\":\""+geminiDummyThoughtSignature+"\"") {
 		t.Fatalf("expected injected thoughtSignature %q, got: %s", geminiDummyThoughtSignature, s)
 	}
+}
+
+func TestEnsureGeminiFunctionCallThoughtSignatures_PreservesUntouchedRawFields(t *testing.T) {
+	body := []byte("{\"generationConfig\": { \"temperature\" : 1.2300, \"nested\": [1,2] }, \"contents\" : [ { \"role\":\"model\", \"parts\":[ { \"functionCall\": {\"name\":\"x\",\"args\":{\"n\":1}}, \"other\": {\"raw\": [1, 2, 3]} } ] } ], \"safetySettings\":[{\"threshold\":\"BLOCK_NONE\"}]}")
+
+	generationConfigBefore := gjson.GetBytes(body, "generationConfig").Raw
+	otherBefore := gjson.GetBytes(body, "contents.0.parts.0.other").Raw
+	safetySettingsBefore := gjson.GetBytes(body, "safetySettings").Raw
+
+	out := ensureGeminiFunctionCallThoughtSignatures(body)
+
+	require.Equal(t, generationConfigBefore, gjson.GetBytes(out, "generationConfig").Raw)
+	require.Equal(t, otherBefore, gjson.GetBytes(out, "contents.0.parts.0.other").Raw)
+	require.Equal(t, safetySettingsBefore, gjson.GetBytes(out, "safetySettings").Raw)
+	require.Equal(t, geminiDummyThoughtSignature, gjson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String())
+}
+
+func TestEnsureGeminiFunctionCallThoughtSignatures_ReplacesNonStringSignature(t *testing.T) {
+	body := []byte("{\"contents\":[{\"parts\":[{\"functionCall\":{\"name\":\"x\",\"args\":{}},\"thoughtSignature\":123}]}]}")
+
+	out := ensureGeminiFunctionCallThoughtSignatures(body)
+
+	require.Equal(t, geminiDummyThoughtSignature, gjson.GetBytes(out, "contents.0.parts.0.thoughtSignature").String())
 }
 
 // TestUnwrapGeminiResponse 测试 unwrapGeminiResponse 的各种输入场景

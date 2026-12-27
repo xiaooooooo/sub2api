@@ -1,7 +1,7 @@
 package service
 
 import (
-	"bytes"
+	"context"
 	"net/http"
 	"net/url"
 	"slices"
@@ -21,34 +21,66 @@ const (
 )
 
 // relaySession prepares the wire body before NewRequest so retries and gzip
-// see exactly the same bytes. Passthrough only normalizes session headers.
-func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, target string, body []byte, preserveBody bool) ([]byte, string) {
+// see exactly the same bytes. Passthrough disables legacy key injection.
+func (s *OpenAIGatewayService) relaySession(ctx context.Context, c *gin.Context, account *Account, target string, body []byte, preserveBody bool) ([]byte, string) {
 	// A retry on a different host shares the same Gin context.
 	if c != nil {
 		c.Set(openAIRelayCacheKeyInjected, false)
 		c.Set(openAIRelayCacheDecision, "skipped")
 	}
-	if s == nil || s.cfg == nil || c == nil || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
+	if s == nil || s.cfg == nil || c == nil || c.Request == nil || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
 		return body, ""
 	}
+	if ctx == nil {
+		ctx = c.Request.Context()
+	}
+	p := promptFrom(ctx)
 	promptActive := false
-	if c.Request != nil && promptFrom(c.Request.Context()) != nil {
-		if !preserveBody {
-			prepared := preparePrompt(c.Request.Context(), account, body, "openai")
-			promptActive = !bytes.Equal(prepared, body)
-			body = prepared
+	injected := false
+	pausedSeed := ""
+	endpoint, err := url.Parse(target)
+	if p != nil {
+		// WS ingress may already have prepared the same body before this HTTP build.
+		// Keep its metric only while that automatic key is still on the wire.
+		autoKeyPrepared := p.promptMetricsSnapshot().AutoPromptCacheKey &&
+			promptExplicitKeyForTurn(ctx, p) == "" &&
+			gjson.GetBytes(body, "prompt_cache_key").Str == p.hint
+		if err == nil && p.allowOpenAI {
+			target := relayCacheTarget(account.ID, endpoint, gjson.GetBytes(body, "model").Str)
+			if p.rejectedPromptKeyTarget() == target || s.cfg.GatewayPauses.Active(target) {
+				if autoKeyPrepared {
+					if updated, deleteErr := sjson.DeleteBytes(body, "prompt_cache_key"); deleteErr == nil {
+						body = updated
+						autoKeyPrepared = false
+					}
+				}
+				if p.eligibleForAutoKeyWithExplicitKey(account, body, promptExplicitKeyForTurn(ctx, p)) {
+					// Keep the same isolated session even when the body key is rejected.
+					pausedSeed = p.hint
+				}
+			}
 		}
-		promptActive = promptActive || gjson.GetBytes(body, "prompt_cache_key").Exists()
+		p.updatePromptMetrics(func(metrics *PromptCacheMetrics) { metrics.AutoPromptCacheKey = autoKeyPrepared })
+		body = preparePromptWithKeyPolicy(ctx, account, body, "openai", pausedSeed != "")
+		injected = p.promptMetricsSnapshot().AutoPromptCacheKey
+		if injected {
+			c.Set(openAIRelayCacheKeyInjected, true)
+			c.Set(openAIRelayCacheDecision, "injected")
+		}
+		// Keep the caller's preserveBody choice. An automatic or explicit key is
+		// already present in body and prepareOpenAIRelaySession will preserve it.
+		// When no Prompt Cache key is present, the legacy relay policy still needs
+		// to be able to inject its configured key for ordinary forward requests.
+		promptActive = injected || pausedSeed != "" || gjson.GetBytes(body, "prompt_cache_key").Exists()
 	}
 	tuning := s.cfg.Tuning()
 	if !tuning.CacheEnabled && !promptActive {
 		return body, ""
 	}
 	apiKeyID := getAPIKeyIDFromContext(c)
-	if apiKeyID <= 0 || c.Request == nil || c.Request.URL == nil || !strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+	if apiKeyID <= 0 || c.Request.URL == nil || !strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
 		return body, ""
 	}
-	endpoint, err := url.Parse(target)
 	if err != nil || !isCustomOpenAITierEndpoint(target) || !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
 		return body, ""
 	}
@@ -64,9 +96,15 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 		return body, ""
 	}
 	paused := !preserveBody && !fields.promptCacheKey.Exists() && s.cfg.GatewayPauses.Active(relayCacheTarget(account.ID, endpoint, fields.model.String()))
-	updated, id, decision := prepareOpenAIRelaySession(apiKeyID, explicitOpenAIHeaderSessionID(c), body, fields, preserveBody || paused)
-	if paused {
+	seed := explicitOpenAIHeaderSessionID(c)
+	if seed == "" {
+		seed = pausedSeed
+	}
+	updated, id, decision := prepareOpenAIRelaySession(apiKeyID, seed, body, fields, preserveBody || paused)
+	if paused || pausedSeed != "" {
 		decision = "paused"
+	} else if injected {
+		decision = "injected"
 	}
 	c.Set(openAIRelayCacheKeyInjected, decision == "injected")
 	c.Set(openAIRelayCacheDecision, decision)
@@ -77,8 +115,14 @@ func relayCacheTarget(accountID int64, endpoint *url.URL, model string) config.P
 	return config.PauseTarget{Feature: "cache", AccountID: accountID, Host: strings.ToLower(endpoint.Scheme + "://" + endpoint.Host), Model: model}
 }
 
-func (s *OpenAIGatewayService) pauseRelayCacheKey(accountID int64, endpoint *url.URL, body []byte) {
+func (s *OpenAIGatewayService) pauseRelayCacheKey(ctx context.Context, c *gin.Context, accountID int64, endpoint *url.URL, body []byte) {
 	target := relayCacheTarget(accountID, endpoint, gjson.GetBytes(body, "model").String())
+	if ctx == nil && c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	if p := promptFrom(ctx); p != nil {
+		p.setRejectedPromptKeyTarget(target)
+	}
 	s.cfg.GatewayPauses.Record(target, time.Now().Add(24*time.Hour))
 }
 

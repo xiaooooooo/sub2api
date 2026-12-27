@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const geminiStickySessionTTL = time.Hour
@@ -516,6 +518,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
 	includeThoughts := (req.Stream || renderWithAntigravity) && claudeRequestEnablesThinking(body)
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, body, mappedModel, includeThoughts)
+	geminiReq = preparePrompt(ctx, account, geminiReq, "gemini")
 	originalClaudeBody := body
 
 	proxyURL := ""
@@ -755,6 +758,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: detected signature-related 400, retrying with downgraded Claude blocks (%s)", account.ID, stageName)
 					// 降级只改写历史块，思考参数沿用客户端原始请求。
 					geminiReq = applyGeminiCompatThinkingConfig(retryGeminiReq, originalClaudeBody, mappedModel, includeThoughts)
+					geminiReq = preparePrompt(ctx, account, geminiReq, "gemini")
 					sleepGeminiBackoff(1)
 					continue
 				}
@@ -1083,6 +1087,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	// Some Gemini upstreams validate tool call parts strictly; ensure any `functionCall` part includes a
 	// `thoughtSignature` to avoid frequent INVALID_ARGUMENT 400s.
 	body = ensureGeminiFunctionCallThoughtSignatures(body)
+	body = preparePrompt(ctx, account, body, "gemini")
 
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
@@ -3529,50 +3534,41 @@ func ensureGeminiFunctionCallThoughtSignatures(body []byte) []byte {
 		return body
 	}
 
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	contents := gjson.GetBytes(body, "contents")
+	if !contents.Exists() || !contents.IsArray() || len(contents.Array()) == 0 {
 		return body
 	}
 
-	contentsAny, ok := payload["contents"].([]any)
-	if !ok || len(contentsAny) == 0 {
-		return body
-	}
-
+	patched := body
 	modified := false
-	for _, c := range contentsAny {
-		cm, ok := c.(map[string]any)
-		if !ok {
+	for contentIndex, content := range contents.Array() {
+		parts := content.Get("parts")
+		if !parts.Exists() || !parts.IsArray() {
 			continue
 		}
-		partsAny, ok := cm["parts"].([]any)
-		if !ok || len(partsAny) == 0 {
-			continue
-		}
-		for _, p := range partsAny {
-			pm, ok := p.(map[string]any)
-			if !ok || pm == nil {
+		for partIndex, part := range parts.Array() {
+			functionCall := part.Get("functionCall")
+			if !functionCall.Exists() || functionCall.Type != gjson.JSON || !strings.HasPrefix(strings.TrimSpace(functionCall.Raw), "{") {
 				continue
 			}
-			if fc, ok := pm["functionCall"].(map[string]any); !ok || fc == nil {
+			thoughtSignature := part.Get("thoughtSignature")
+			if thoughtSignature.Type == gjson.String && strings.TrimSpace(thoughtSignature.String()) != "" {
 				continue
 			}
-			ts, _ := pm["thoughtSignature"].(string)
-			if strings.TrimSpace(ts) == "" {
-				pm["thoughtSignature"] = geminiDummyThoughtSignature
-				modified = true
+			path := fmt.Sprintf("contents.%d.parts.%d.thoughtSignature", contentIndex, partIndex)
+			var err error
+			patched, err = sjson.SetRawBytes(patched, path, []byte(strconv.Quote(geminiDummyThoughtSignature)))
+			if err != nil {
+				return body
 			}
+			modified = true
 		}
 	}
 
 	if !modified {
 		return body
 	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return body
-	}
-	return b
+	return patched
 }
 
 func extractGeminiFinishReason(geminiResp map[string]any) string {

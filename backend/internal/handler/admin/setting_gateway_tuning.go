@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -14,7 +15,9 @@ func (h *SettingHandler) GetGatewayTuning(c *gin.Context) {
 }
 
 func (h *SettingHandler) UpdateGatewayTuning(c *gin.Context) {
-	var req service.GatewayTuningSettings
+	// Older admin clients omit prompt_cache when saving unrelated settings.
+	current := h.settingService.GatewayTuning()
+	req := service.GatewayTuningSettings{Values: &config.GatewayTuning{PromptCache: current.Values.PromptCache}}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20)
 	if err := c.ShouldBindJSON(&req); err != nil || req.Values == nil {
 		response.BadRequest(c, "Invalid gateway settings")

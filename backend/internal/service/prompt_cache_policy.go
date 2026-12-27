@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -15,6 +16,7 @@ import (
 
 type promptContextKey struct{}
 type promptRequest struct {
+	mu                            sync.Mutex
 	cfg                           config.PromptCacheConfig
 	router                        *promptRouter
 	store                         PromptBindingStore
@@ -22,12 +24,79 @@ type promptRequest struct {
 	key, prefix, hint, model      string
 	markers, oneHour, allowOpenAI bool
 	explicitKey, retention        string
+	rejectedKeyTarget             config.PauseTarget
 	binding, primary              promptBinding
 	loaded, tripped               bool
-	rateLimited                   map[int64]struct{}
+	capacityFallback              bool
+	openAIExplicitSet             bool
+	transientFailure              bool
+	retryableFailures             map[int64]struct{}
+	attempted                     map[int64]struct{}
 	members                       []int64
 	metrics                       PromptCacheMetrics
 	release                       func()
+}
+
+func (p *promptRequest) updatePromptMetrics(update func(*PromptCacheMetrics)) {
+	if p == nil || update == nil {
+		return
+	}
+	p.mu.Lock()
+	update(&p.metrics)
+	p.mu.Unlock()
+}
+
+func (p *promptRequest) takePromptMetrics() PromptCacheMetrics {
+	if p == nil {
+		return PromptCacheMetrics{}
+	}
+	p.mu.Lock()
+	metrics := p.metrics
+	p.metrics = PromptCacheMetrics{}
+	p.mu.Unlock()
+	return metrics
+}
+
+func (p *promptRequest) promptMetricsSnapshot() PromptCacheMetrics {
+	if p == nil {
+		return PromptCacheMetrics{}
+	}
+	p.mu.Lock()
+	metrics := p.metrics
+	p.mu.Unlock()
+	return metrics
+}
+
+func (p *promptRequest) rejectedPromptKeyTarget() config.PauseTarget {
+	if p == nil {
+		return config.PauseTarget{}
+	}
+	p.mu.Lock()
+	target := p.rejectedKeyTarget
+	p.mu.Unlock()
+	return target
+}
+
+func (p *promptRequest) setRejectedPromptKeyTarget(target config.PauseTarget) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.rejectedKeyTarget = target
+	p.mu.Unlock()
+}
+
+func promptExplicitKeyForTurn(ctx context.Context, p *promptRequest) string {
+	if p == nil {
+		return ""
+	}
+	if turnPolicy, ok := openAIWSPromptCacheTurnPolicyFromContext(ctx); ok {
+		if !turnPolicy.hasExplicitKey {
+			return ""
+		}
+		return turnPolicy.explicitKeyRaw
+	}
+	return p.explicitKey
 }
 
 func promptFrom(ctx context.Context) *promptRequest {
@@ -62,8 +131,9 @@ func (p *promptRequest) applyOverrides(values map[string]any, model string) {
 	applyBool("metrics", &p.cfg.Metrics)
 	if value, ok := values["openai_auto"].(bool); ok {
 		p.cfg.OpenAIAuto = value
-		p.allowOpenAI = value
+		p.openAIExplicitSet = true
 	}
+	p.allowOpenAI = p.cfg.OpenAIAuto
 	if value, ok := values["anthropic_ttl"].(string); ok && (value == "5m" || value == "1h") {
 		p.cfg.AnthropicTTL = value
 		p.oneHour = value == "1h"
@@ -122,12 +192,23 @@ func (router *promptRouter) begin(c *gin.Context, api *APIKey, model string, bod
 	if cfg == nil || api == nil || c == nil || c.Request == nil {
 		return noop
 	}
+	globalConfig := cfg.Tuning().PromptCache
+	if !globalConfig.Enabled {
+		return noop
+	}
 	root := parseRawJSONView(body)
 	// References and opaque reasoning state are owned by one upstream account.
 	if root.Get("previous_response_id").Exists() || root.Get("conversation").Exists() || root.Get("cachedContent").Exists() || root.Get("cached_content").Exists() || promptFieldPresent(body, "encrypted_content") || promptFieldPresent(body, "thoughtSignature") || promptFieldPresent(body, "signature") || root.Get("input.#(type==\"item_reference\")").Exists() {
 		return noop
 	}
-	p := &promptRequest{cfg: cfg.PromptCache, router: router, group: derefGroupID(api.GroupID), model: model, oneHour: cfg.PromptCache.AnthropicTTL == "1h"}
+	// The one-hour preference also requires an explicit channel or group capability.
+	p := &promptRequest{
+		cfg:         globalConfig,
+		router:      router,
+		group:       derefGroupID(api.GroupID),
+		model:       model,
+		allowOpenAI: globalConfig.OpenAIAuto,
+	}
 	p.store, _ = cache.(PromptBindingStore)
 	// Never call loadCache on the request path: a cold snapshot must not trigger SQL.
 	if channels != nil {
@@ -143,20 +224,12 @@ func (router *promptRouter) begin(c *gin.Context, api *APIKey, model string, bod
 	if !p.cfg.Enabled {
 		return noop
 	}
-	if p.cfg.StickyTTL <= 0 || p.cfg.StickyTTL > 86400 {
-		p.cfg.StickyTTL = 600
-	}
-	if p.cfg.MinTokens <= 0 || p.cfg.MinTokens > 1000000 {
-		p.cfg.MinTokens = 1024
-	}
-	if p.cfg.CircuitFailures <= 0 {
-		p.cfg.CircuitFailures = 3
-	}
 	p.markers = promptFieldPresent(body, "cache_control")
 	p.explicitKey = strings.Clone(root.Get("prompt_cache_key").Raw)
 	p.retention = strings.Clone(root.Get("prompt_cache_retention").Raw)
 	user := strconv.FormatInt(api.UserID, 10)
-	p.hint, p.prefix = promptPrefix(body, user, model, p.cfg.ToolsSort)
+	sortTools := p.cfg.ToolsSort && !p.markers
+	p.hint, p.prefix = promptPrefix(body, user, model, sortTools)
 	session := strings.TrimSpace(c.GetHeader("session_id"))
 	if session == "" {
 		session = strings.TrimSpace(c.GetHeader("x-claude-session-id"))
@@ -181,14 +254,39 @@ func (p *promptRequest) ttl() time.Duration { return time.Duration(p.cfg.StickyT
 
 // Called on the provider payload, before signing, compression and request creation.
 func preparePrompt(ctx context.Context, a *Account, body []byte, protocol string) []byte {
+	return preparePromptWithKeyPolicy(ctx, a, body, protocol, false)
+}
+
+func (p *promptRequest) eligibleForAutoKeyWithExplicitKey(a *Account, body []byte, explicitKey string) bool {
+	if !p.cfg.OpenAIAuto || !p.allowOpenAI || explicitKey != "" ||
+		gjson.GetBytes(body, "prompt_cache_key").Exists() {
+		return false
+	}
+	// A custom OpenAI-compatible endpoint must opt in at channel or group level.
+	// The official API remains enabled by the global default for compatibility.
+	if !p.openAIExplicitSet && !isOfficialOpenAIModelsBaseURL(a.GetOpenAIBaseURL()) {
+		return false
+	}
+	return longPrompt(body, p.cfg.MinTokens, false)
+}
+
+// On a rejected automatic key, keep all other normalization on the retry.
+func preparePromptWithKeyPolicy(ctx context.Context, a *Account, body []byte, protocol string, skipAutoKey bool) []byte {
 	p := promptFrom(ctx)
 	if p == nil || !promptAccount(a) {
 		return body
 	}
-	if p.cfg.ToolsSort {
+	explicitKey, retention := promptExplicitKeyForTurn(ctx, p), p.retention
+	if turnPolicy, ok := openAIWSPromptCacheTurnPolicyFromContext(ctx); ok {
+		retention = ""
+		if turnPolicy.hasRetention {
+			retention = turnPolicy.retentionRaw
+		}
+	}
+	if p.cfg.ToolsSort && (protocol != "anthropic" || !p.markers) {
 		var changed bool
-		body, changed = sortedPromptTools(body)
-		p.metrics.ToolsSorted = p.metrics.ToolsSorted || changed
+		body, changed = sortPromptToolArrays(body, protocol == "gemini")
+		p.updatePromptMetrics(func(metrics *PromptCacheMetrics) { metrics.ToolsSorted = metrics.ToolsSorted || changed })
 	}
 	switch protocol {
 	case "anthropic":
@@ -196,26 +294,28 @@ func preparePrompt(ctx context.Context, a *Account, body []byte, protocol string
 			return body
 		}
 		hour := p.oneHour && p.cfg.AnthropicTTL == "1h" && (!a.IsBedrock() || isBedrockClaude45OrNewer(promptTarget(a, p.model).Model))
-		body, p.metrics.AutoCacheBreakpoint = addPromptBreakpoints(body, hour)
+		var added bool
+		body, added = addPromptBreakpoints(body, hour)
+		p.updatePromptMetrics(func(metrics *PromptCacheMetrics) { metrics.AutoCacheBreakpoint = added })
 	case "openai":
 		if a.Platform != PlatformOpenAI || a.UsesOpenAICodexProtocol() {
 			return body
 		}
-		if p.retention != "" && gjson.GetBytes(body, "prompt_cache_retention").Raw != p.retention {
-			body, _ = sjson.SetRawBytes(body, "prompt_cache_retention", []byte(p.retention))
+		if retention != "" && gjson.GetBytes(body, "prompt_cache_retention").Raw != retention {
+			body, _ = sjson.SetRawBytes(body, "prompt_cache_retention", []byte(retention))
 		}
-		if p.explicitKey != "" {
-			if gjson.GetBytes(body, "prompt_cache_key").Raw != p.explicitKey {
-				body, _ = sjson.SetRawBytes(body, "prompt_cache_key", []byte(p.explicitKey))
+		if explicitKey != "" {
+			if gjson.GetBytes(body, "prompt_cache_key").Raw != explicitKey {
+				body, _ = sjson.SetRawBytes(body, "prompt_cache_key", []byte(explicitKey))
 			}
 			return body
 		}
-		if !p.cfg.OpenAIAuto || !p.allowOpenAI || gjson.GetBytes(body, "prompt_cache_key").Exists() || !longPrompt(body, p.cfg.MinTokens, false) {
+		if skipAutoKey || !p.eligibleForAutoKeyWithExplicitKey(a, body, explicitKey) {
 			return body
 		}
 		if updated, err := sjson.SetBytes(body, "prompt_cache_key", p.hint); err == nil {
 			body = updated
-			p.metrics.AutoPromptCacheKey = true
+			p.updatePromptMetrics(func(metrics *PromptCacheMetrics) { metrics.AutoPromptCacheKey = true })
 		}
 	}
 	return body

@@ -698,6 +698,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if account == nil {
 		return errors.New("account is nil")
 	}
+	ctx = withOpenAIWSPromptCacheState(ctx)
+	firstClientPromptPolicySource := append([]byte(nil), firstClientMessage...)
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
@@ -808,7 +810,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, blocked.Message, blocked)
 	}
 	firstClientMessage = updatedFirst
-	firstClientMessage = preparePrompt(ctx, account, firstClientMessage, "openai")
+	firstPromptCachePolicyCtx := openAIWSPromptCacheTurnContext(ctx, firstClientPromptPolicySource)
+	firstClientMessage = preparePrompt(firstPromptCachePolicyCtx, account, firstClientMessage, "openai")
 	promptCacheKey := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "prompt_cache_key").String())
 
 	// 在 policy filter 之后再提取 service_tier / reasoning_effort 用于
@@ -1009,6 +1012,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if field, conflict := requestmodel.ConflictingField("application/json", payload); conflict {
 				return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
 			}
+			rawClientPayload := append([]byte(nil), payload...)
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
 			responseCreateAt := time.Time{}
@@ -1147,7 +1151,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
-				out = preparePrompt(ctx, account, out, "openai")
+				promptCachePolicyCtx := openAIWSPromptCacheTurnContext(ctx, rawClientPayload)
+				out = preparePrompt(promptCachePolicyCtx, account, out, "openai")
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				_, actualModel := usageMeta.turnModels(requestModelForThisFrame)
 				SetOpsUpstreamModel(c, actualModel)

@@ -120,17 +120,55 @@ func TestOpenAIRelaySessionPrefix(t *testing.T) {
 	account := newOpenAIRejectedFieldTestAccount()
 	const endpoint = "https://new.example/v1/responses"
 	c.Set("api_key", &APIKey{ID: 10})
-	_, a := svc.relaySession(c, account, endpoint, first, false)
-	_, b := svc.relaySession(c, account, endpoint, later, false)
+	_, a := svc.relaySession(c.Request.Context(), c, account, endpoint, first, false)
+	_, b := svc.relaySession(c.Request.Context(), c, account, endpoint, later, false)
 	require.NotEmpty(t, a)
 	require.Equal(t, a, b)
 	c.Set("api_key", &APIKey{ID: 11})
-	_, other := svc.relaySession(c, account, endpoint, later, false)
+	_, other := svc.relaySession(c.Request.Context(), c, account, endpoint, later, false)
 	require.NotEqual(t, a, other)
-	_, unsupported := svc.relaySession(c, account, endpoint, []byte(`{"model":"gpt-4o"}`), false)
+	_, unsupported := svc.relaySession(c.Request.Context(), c, account, endpoint, []byte(`{"model":"gpt-4o"}`), false)
 	require.Empty(t, unsupported)
-	_, insecure := svc.relaySession(c, account, "http://new.example/v1/responses", first, false)
+	_, insecure := svc.relaySession(c.Request.Context(), c, account, "http://new.example/v1/responses", first, false)
 	require.Empty(t, insecure)
+}
+
+func TestOpenAIRelaySessionKeepsLegacyInjectionWithPromptContext(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":"first"}`)
+	c := newOpenAIRejectedFieldTestContext(body)
+	c.Set("api_key", &APIKey{ID: 42, UserID: 7})
+	svc := &OpenAIGatewayService{cfg: &config.Config{
+		PromptCache: config.PromptCacheConfig{Enabled: true, MinTokens: 1024},
+		Gateway:     config.GatewayConfig{OpenAIRelaySessionHosts: []string{"compat.example"}},
+	}}
+	svc.cfg.PublishTuning(config.GatewayTuning{CacheEnabled: true, CacheHosts: []string{"compat.example"}})
+	account := newOpenAIRejectedFieldTestAccount()
+	group := int64(24)
+	end := svc.BeginPromptCache(c, &APIKey{ID: 42, UserID: 7, GroupID: &group}, "gpt-5.4", body)
+	defer end()
+
+	wire, id := svc.relaySession(c.Request.Context(), c, account, "https://compat.example/v1/responses", body, false)
+	require.NotEmpty(t, id)
+	require.Equal(t, id, gjson.GetBytes(wire, "prompt_cache_key").String())
+	require.Equal(t, "injected", c.GetString(openAIRelayCacheDecision))
+}
+
+func TestOpenAIRelaySessionPassthroughPreservesBodyWithPromptContext(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":"first"}`)
+	c := newOpenAIRejectedFieldTestContext(body)
+	c.Set("api_key", &APIKey{ID: 42, UserID: 7})
+	svc := &OpenAIGatewayService{cfg: &config.Config{
+		PromptCache: config.PromptCacheConfig{Enabled: true, MinTokens: 1024},
+	}}
+	svc.cfg.PublishTuning(config.GatewayTuning{CacheEnabled: true, CacheHosts: []string{"compat.example"}})
+	account := newOpenAIRejectedFieldTestAccount()
+	group := int64(24)
+	end := svc.BeginPromptCache(c, &APIKey{ID: 42, UserID: 7, GroupID: &group}, "gpt-5.4", body)
+	defer end()
+
+	wire, _ := svc.relaySession(c.Request.Context(), c, account, "https://compat.example/v1/responses", body, true)
+	require.Equal(t, body, wire)
+	require.Equal(t, "preserved", c.GetString(openAIRelayCacheDecision))
 }
 
 func TestOpenAIOutputTimingWithoutCacheProbe(t *testing.T) {
@@ -214,7 +252,7 @@ func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
 	account := newOpenAIRejectedFieldTestAccount()
 	endpoint := pauses[0].Host + "/v1/responses"
 	check := func(data []byte, expected string) {
-		wire, _ := svc.relaySession(c, account, endpoint, data, false)
+		wire, _ := svc.relaySession(c.Request.Context(), c, account, endpoint, data, false)
 		require.Equal(t, expected, c.GetString(openAIRelayCacheDecision))
 		if expected != "injected" {
 			require.Equal(t, data, wire)
