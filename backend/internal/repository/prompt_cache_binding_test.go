@@ -13,8 +13,9 @@ import (
 func TestPromptCacheRedisSlidingAndCAS(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer client.Close()
-	cache := NewGatewayCache(client).(service.PromptBindingStore)
+	defer func() { _ = client.Close() }()
+	cache, ok := NewGatewayCache(client).(service.PromptBindingStore)
+	require.True(t, ok)
 	call := func(old, next, want string) {
 		value, err := cache.PromptBinding(context.Background(), "test", old, next, 10*time.Minute)
 		require.NoError(t, err)
@@ -36,11 +37,13 @@ func TestPromptCacheRedisSlidingAndCAS(t *testing.T) {
 func TestPromptCacheRedisCircuitStateSharedAcrossInstances(t *testing.T) {
 	server := miniredis.RunT(t)
 	firstClient := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer firstClient.Close()
+	defer func() { _ = firstClient.Close() }()
 	secondClient := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer secondClient.Close()
-	first := NewGatewayCache(firstClient).(service.PromptFailureStore)
-	second := NewGatewayCache(secondClient).(service.PromptFailureStore)
+	defer func() { _ = secondClient.Close() }()
+	first, ok := NewGatewayCache(firstClient).(service.PromptFailureStore)
+	require.True(t, ok)
+	second, ok := NewGatewayCache(secondClient).(service.PromptFailureStore)
+	require.True(t, ok)
 	members := []int64{11, 12}
 	call := func(store service.PromptFailureStore, accountID int64, hard bool) bool {
 		tripped, err := store.PromptFailure(context.Background(), "shared-route", accountID, hard, members, 2, time.Minute)
@@ -59,11 +62,13 @@ func TestPromptCacheRedisCircuitStateSharedAcrossInstances(t *testing.T) {
 func TestPromptCacheColdStartLockSharedAcrossInstances(t *testing.T) {
 	server := miniredis.RunT(t)
 	firstClient := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer firstClient.Close()
+	defer func() { _ = firstClient.Close() }()
 	secondClient := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer secondClient.Close()
-	first := NewGatewayCache(firstClient).(service.PromptColdStartStore)
-	second := NewGatewayCache(secondClient).(service.PromptColdStartStore)
+	defer func() { _ = secondClient.Close() }()
+	first, ok := NewGatewayCache(firstClient).(service.PromptColdStartStore)
+	require.True(t, ok)
+	second, ok := NewGatewayCache(secondClient).(service.PromptColdStartStore)
+	require.True(t, ok)
 	ctx := context.Background()
 
 	acquired, err := first.AcquirePromptColdStart(ctx, "shared-prefix", "owner-a", 30*time.Second)

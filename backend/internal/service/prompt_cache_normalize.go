@@ -74,9 +74,9 @@ func promptFieldPresent(body []byte, key string) bool {
 func promptHash(parts ...string) string {
 	hash := xxhash.New()
 	for _, part := range parts {
-		hash.WriteString(strconv.Itoa(len(part)))
-		hash.WriteString(":")
-		hash.WriteString(part)
+		_, _ = hash.WriteString(strconv.Itoa(len(part)))
+		_, _ = hash.WriteString(":")
+		_, _ = hash.WriteString(part)
 	}
 	return strconv.FormatUint(hash.Sum64(), 16)
 }
@@ -97,13 +97,13 @@ func hashPromptValue(hash *xxhash.Digest, v gjson.Result) {
 			quoted = !quoted
 		case ' ', '\r', '\n', '\t':
 			if !quoted {
-				hash.WriteString(raw[start:i])
+				_, _ = hash.WriteString(raw[start:i])
 				start = i + 1
 			}
 		}
 	}
-	hash.WriteString(raw[start:])
-	hash.WriteString("\n")
+	_, _ = hash.WriteString(raw[start:])
+	_, _ = hash.WriteString("\n")
 }
 
 func promptPrefix(body []byte, user, model string, sortTools bool) (string, string) {

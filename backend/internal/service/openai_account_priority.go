@@ -41,9 +41,6 @@ func (tier *openAIAccountPriorityTier) promotedOwner(accountID int64) int64 {
 	return tier.stickyID
 }
 
-func openAIAccountPriorityTiers(accounts []Account, stickyID int64) []openAIAccountPriorityTier {
-	return openAIPriorityGroups(accountPriorityTiers(accounts), stickyID)
-}
 func openAIPriorityGroups(groups [][]Account, stickyID int64) []openAIAccountPriorityTier {
 	if len(groups) == 0 {
 		return []openAIAccountPriorityTier{{}}

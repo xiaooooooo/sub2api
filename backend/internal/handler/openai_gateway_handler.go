@@ -3291,7 +3291,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 		}
 	}
-	ctx = c.Request.Context()
 	// Initialize the prompt-cache request once the composite route context is
 	// final. The WebSocket relay reuses this context for the first and every
 	// subsequent response.create frame, including account failover attempts.

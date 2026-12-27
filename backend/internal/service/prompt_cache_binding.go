@@ -76,7 +76,12 @@ func (s *promptShard) lookup(key string, now time.Time) promptEntry {
 	s.Lock()
 	defer s.Unlock()
 	if e := s.items[key]; e != nil {
-		v := e.Value.(promptEntry)
+		v, ok := e.Value.(promptEntry)
+		if !ok {
+			s.order.Remove(e)
+			delete(s.items, key)
+			return promptEntry{}
+		}
 		if now.Before(v.expires) {
 			s.order.MoveToFront(e)
 			return v
@@ -93,9 +98,11 @@ func (s *promptShard) put(v promptEntry, expected promptBinding, authoritative b
 		s.items = make(map[string]*list.Element)
 	}
 	if e := s.items[v.key]; e != nil {
-		old := e.Value.(promptEntry)
-		if old.expires.After(v.checked) && ((!authoritative && old.value != expected) || old.checked.After(v.checked)) {
-			return old.value
+		old, ok := e.Value.(promptEntry)
+		if ok {
+			if old.expires.After(v.checked) && ((!authoritative && old.value != expected) || old.checked.After(v.checked)) {
+				return old.value
+			}
 		}
 		s.order.Remove(e)
 		delete(s.items, v.key)
@@ -107,7 +114,9 @@ func (s *promptShard) put(v promptEntry, expected promptBinding, authoritative b
 	}
 	if s.order.Len() > 1024 {
 		e := s.order.Back()
-		delete(s.items, e.Value.(promptEntry).key)
+		if evicted, ok := e.Value.(promptEntry); ok {
+			delete(s.items, evicted.key)
+		}
 		s.order.Remove(e)
 	}
 	return v.value
