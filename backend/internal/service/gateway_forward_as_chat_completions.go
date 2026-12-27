@@ -86,7 +86,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	reqStream := true
 
 	// 4. Enable top-level automatic prompt caching for Claude API-key upstreams
-	applyChatCompletionsAnthropicAutoCache(account, mappedModel, body, anthropicReq)
+	if pc := promptFrom(ctx); pc == nil || !promptAccount(account) {
+		applyChatCompletionsAnthropicAutoCache(account, mappedModel, body, anthropicReq)
+	}
 
 	logger.L().Debug("gateway forward_as_chat_completions: model mapping applied",
 		zap.Int64("account_id", account.ID),
@@ -121,6 +123,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	// 7. Enforce cache_control block limit
+	anthropicBody = preparePrompt(ctx, account, anthropicBody, "anthropic")
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
 	// 8. Get access token

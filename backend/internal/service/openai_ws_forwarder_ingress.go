@@ -505,6 +505,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		normalized = policyApplied
+		// Apply the HTTP prompt-cache normalization policy to every WebSocket turn.
+		normalized = preparePrompt(ctx, account, normalized, "openai")
+		promptCacheKey = strings.TrimSpace(gjson.GetBytes(normalized, "prompt_cache_key").String())
 		ingressSessionOriginalModel = originalModel
 
 		return openAIWSClientPayload{

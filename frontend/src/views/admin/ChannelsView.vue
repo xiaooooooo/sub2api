@@ -235,6 +235,26 @@
               </p>
             </div>
 
+            <fieldset class="space-y-2">
+              <legend class="input-label">{{ t('admin.channels.form.promptCache') }}</legend>
+              <p class="input-hint">{{ t('admin.channels.form.promptCacheHint') }}</p>
+              <label class="flex items-center gap-2 text-sm">
+                <input v-model="form.promptOpenAI" type="checkbox" data-testid="prompt-openai" />
+                {{ t('admin.channels.form.promptOpenAI') }}
+              </label>
+              <label class="flex items-center gap-2 text-sm">
+                <input v-model="form.promptHour" type="checkbox" data-testid="prompt-hour" />
+                {{ t('admin.channels.form.promptHour') }}
+              </label>
+              <label class="input-label" for="prompt-ttl">{{ t('admin.channels.form.promptTTL') }}</label>
+              <select id="prompt-ttl" v-model="form.promptTTL" class="input">
+                <option :value="0">{{ t('admin.channels.form.promptDefault') }}</option>
+                <option :value="600">{{ t('admin.channels.form.promptShort') }}</option>
+                <option :value="3600">{{ t('admin.channels.form.promptLong') }}</option>
+                <option v-if="![0, 600, 3600].includes(form.promptTTL)" :value="form.promptTTL">{{ form.promptTTL }}</option>
+              </select>
+            </fieldset>
+
             <!-- Billing Basis -->
             <div>
               <label class="input-label">{{ t('admin.channels.form.billingModelSource', 'Billing Basis') }}</label>
@@ -817,6 +837,9 @@ const form = reactive({
   description: '',
   status: 'active',
   restrict_models: false,
+  promptOpenAI: false,
+  promptHour: false,
+  promptTTL: 0,
   expose_response_model: false,
   billing_model_source: 'channel_mapped' as string,
   platforms: [] as PlatformSection[],
@@ -1265,6 +1288,12 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
     section => section.enabled && section.platform === 'anthropic' && section.bedrock_cc_compat
   )
   // Channel-level boolean: lets users see the actual response model in usage records.
+  const prompt = { ...(featuresConfig.prompt_cache as Record<string, unknown> | undefined) }
+  if (form.promptOpenAI || 'openai_auto' in prompt) prompt.openai_auto = form.promptOpenAI
+  if (form.promptHour || 'anthropic_ttl' in prompt) prompt.anthropic_ttl = form.promptHour ? '1h' : '5m'
+  if (form.promptTTL) prompt.sticky_ttl = form.promptTTL
+  else delete prompt.sticky_ttl
+  if (Object.keys(prompt).length || featuresConfig.prompt_cache) featuresConfig.prompt_cache = prompt
   featuresConfig.expose_response_model = !!form.expose_response_model
 
   return { group_ids: uniqueGroupIds, model_pricing, model_mapping, features_config: featuresConfig }
@@ -1449,6 +1478,9 @@ function resetForm() {
   form.description = ''
   form.status = 'active'
   form.restrict_models = false
+  form.promptOpenAI = false
+  form.promptHour = false
+  form.promptTTL = 0
   form.expose_response_model = false
   form.billing_model_source = 'channel_mapped'
   form.platforms = []
@@ -1472,6 +1504,10 @@ async function openEditDialog(channel: Channel) {
   form.description = channel.description || ''
   form.status = channel.status
   form.restrict_models = channel.restrict_models || false
+  const prompt = channel.features_config?.prompt_cache as Record<string, unknown> | undefined
+  form.promptOpenAI = prompt?.openai_auto === true
+  form.promptHour = prompt?.anthropic_ttl === '1h'
+  form.promptTTL = Number(prompt?.sticky_ttl ?? 0)
   form.expose_response_model = channel.features_config?.expose_response_model === true
   form.billing_model_source = channel.billing_model_source || 'channel_mapped'
   form.apply_pricing_to_account_stats = channel.apply_pricing_to_account_stats || false

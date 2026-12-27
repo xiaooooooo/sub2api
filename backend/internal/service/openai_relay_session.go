@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,8 +31,17 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	if s == nil || s.cfg == nil || c == nil || account == nil || !account.IsOpenAIApiKey() || account.UsesOpenAICodexProtocol() {
 		return body, ""
 	}
+	promptActive := false
+	if c.Request != nil && promptFrom(c.Request.Context()) != nil {
+		if !preserveBody {
+			prepared := preparePrompt(c.Request.Context(), account, body, "openai")
+			promptActive = !bytes.Equal(prepared, body)
+			body = prepared
+		}
+		promptActive = promptActive || gjson.GetBytes(body, "prompt_cache_key").Exists()
+	}
 	tuning := s.cfg.Tuning()
-	if !tuning.CacheEnabled {
+	if !tuning.CacheEnabled && !promptActive {
 		return body, ""
 	}
 	apiKeyID := getAPIKeyIDFromContext(c)
@@ -42,7 +52,7 @@ func (s *OpenAIGatewayService) relaySession(c *gin.Context, account *Account, ta
 	if err != nil || !isCustomOpenAITierEndpoint(target) || !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
 		return body, ""
 	}
-	auto := tuning.CacheAuto && endpoint.Scheme == "https" && endpoint.Hostname() != "" && endpoint.User == nil
+	auto := promptActive || tuning.CacheAuto && endpoint.Scheme == "https" && endpoint.Hostname() != "" && endpoint.User == nil
 	if !auto && !slices.ContainsFunc(tuning.CacheHosts, func(host string) bool {
 		return strings.EqualFold(strings.TrimSpace(host), endpoint.Hostname())
 	}) {

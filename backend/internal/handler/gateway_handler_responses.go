@@ -216,6 +216,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		UserAgent: c.GetHeader("User-Agent"),
 		APIKeyID:  apiKey.ID,
 	}
+	defer h.gatewayService.BeginPromptCache(c, apiKey, reqModel, body)()
+	requestCtx = c.Request.Context()
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
 	selectionSessionHash := sessionHash
@@ -553,6 +555,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		} else {
 			result, err = h.gatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
 		}
+		service.FinishPromptAttempt(c.Request.Context(), account, result, err)
 		nonStreamDrain.noteForward(account, result, err)
 
 		if accountReleaseFunc != nil {

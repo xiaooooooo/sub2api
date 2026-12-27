@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -122,6 +123,7 @@ func (s *GatewayService) ForwardAsResponses(
 	}
 
 	// 7. Enforce cache_control block limit
+	anthropicBody = preparePrompt(ctx, account, anthropicBody, "anthropic")
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
 	// 8. Get access token
@@ -291,11 +293,26 @@ func (s *GatewayService) ForwardAsResponses(
 }
 
 func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	var requestBody map[string]any
-	if err := decoder.Decode(&requestBody); err != nil {
-		return body, apicompat.ResponsesClientToolMapping{}, err
+	root := parseRawJSONView(body)
+	if !root.Get("tools").Exists() && !bytes.Contains(body, []byte("additional_tools")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body, apicompat.ResponsesClientToolMapping{}, nil
+	}
+	// Client-tool lowering owns these fields only. Preserve instructions,
+	// metadata and all unrelated extension bytes, including large numbers.
+	requestBody := make(map[string]any, 3)
+	fields := []string{"tools", "input", "tool_choice"}
+	for _, field := range fields {
+		raw := root.Get(field)
+		if !raw.Exists() {
+			continue
+		}
+		decoder := json.NewDecoder(strings.NewReader(raw.Raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return body, apicompat.ResponsesClientToolMapping{}, err
+		}
+		requestBody[field] = value
 	}
 	additionalToolsChanged, err := liftResponsesAdditionalTools(requestBody)
 	if err != nil {
@@ -310,9 +327,16 @@ func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.Respo
 	if !changed {
 		return body, mapping, nil
 	}
-	rebuilt, err := json.Marshal(requestBody)
-	if err != nil {
-		return body, apicompat.ResponsesClientToolMapping{}, err
+	rebuilt := body
+	for _, field := range fields {
+		value, ok := requestBody[field]
+		if !ok {
+			continue
+		}
+		rebuilt, err = sjson.SetBytes(rebuilt, field, value)
+		if err != nil {
+			return body, apicompat.ResponsesClientToolMapping{}, err
+		}
 	}
 	return rebuilt, mapping, nil
 }

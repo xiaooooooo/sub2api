@@ -133,6 +133,23 @@ describe('ChannelsView expose response model', () => {
     wrapper.unmount()
   })
 
+  it('saves prompt cache opt-ins and preserves group overrides', async () => {
+    const groups = { 11: { min_tokens: 4096 } }
+    stored = [makeChannel({ prompt_cache: { groups, sticky_ttl: 600 } })]
+    const wrapper = mountView()
+    await flushPromises()
+    await clickButton(wrapper, 'common.edit')
+    await wrapper.get('[data-testid="prompt-openai"]').setValue(true)
+    await wrapper.get('[data-testid="prompt-hour"]').setValue(true)
+    await wrapper.get('#prompt-ttl').setValue('3600')
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    expect(updateChannel.mock.calls[0][1].features_config.prompt_cache).toEqual({
+      groups, sticky_ttl: 3600, openai_auto: true, anthropic_ttl: '1h'
+    })
+    wrapper.unmount()
+  })
+
   it('turns the toggle off on update while preserving other features', async () => {
     stored = [makeChannel({ expose_response_model: true, future_feature: { enabled: true } })]
     const wrapper = mountView()

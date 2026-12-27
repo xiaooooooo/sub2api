@@ -690,6 +690,7 @@ type UsageLog struct {
 
 // AdminUsageLog 是管理员接口使用的 usage log DTO（包含管理员字段）。
 type AdminUsageLog struct {
+	PromptCache *service.PromptCacheMetrics `json:"prompt_cache,omitempty"`
 	UsageLog
 	StreamTiming *service.OpenAIStreamTiming `json:"stream_timing,omitempty"`
 

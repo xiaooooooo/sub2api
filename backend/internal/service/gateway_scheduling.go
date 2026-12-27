@@ -217,6 +217,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if group != nil && requestedModel != "" && modelRoutingAppliesToPlatform(platform, group.Platform) {
 		req.setRoutes(group.GetRoutingAccountIDs(requestedModel))
 	}
+	if promptRouting(ctx, groupID) != nil {
+		req.stickyID = 0
+		stickyAccountID = 0
+	}
 	// Reuse the group-filtered snapshot. AccountGroups are omitted from snapshots.
 	if sessionHash != "" && stickyAccountID > 0 {
 		for i := range accounts {
@@ -274,7 +278,7 @@ func (s *GatewayService) selectGatewayPriority(ctx context.Context, req gatewayP
 		return true
 	}
 
-	for _, tier := range accountPriorityTiers(accounts) {
+	for _, tier := range promptRouting(ctx, req.groupID).tiers(ctx, accountPriorityTiers(accounts), req.model, req.excluded) {
 		// Prefer a compatible sticky account inside its own tier, before fetching load.
 		// If a model route points elsewhere in this tier, try that route first.
 		var sticky *Account

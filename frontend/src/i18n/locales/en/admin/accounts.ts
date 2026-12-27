@@ -1236,6 +1236,8 @@ export default {
       loadFactor: 'Load Factor',
       loadFactorHint: 'Higher load factor increases scheduling frequency',
       priority: 'Priority',
+      cacheDomain: 'Cache domain',
+      cacheDomainHint: 'Use the same name only for keys sharing an upstream cache. Leave blank for account isolation.',
       priorityHint: 'Lower value accounts are used first',
       billingRateMultiplier: 'Billing Rate Multiplier',
       billingRateMultiplierHint: '0 = free, affects account billing only',

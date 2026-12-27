@@ -1505,6 +1505,17 @@ func TestOpenAIResponsesWebSocket_PassthroughUsageLogPersistsUserAgentAndReasoni
 	require.True(t, got.log.OpenAIWSMode)
 }
 
+func TestOpenAIResponsesWebSocket_PromptCacheMetricsReachUsageLog(t *testing.T) {
+	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+		promptCacheEnabled: true,
+		firstPayload:       fmt.Sprintf(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"input_text","text":%q}]}`, strings.Repeat("stable prompt ", 400)),
+	})
+
+	require.NotNil(t, got.log.PromptCache)
+	require.Equal(t, "9901", got.log.PromptCache.CacheDomain)
+	require.Equal(t, 2, got.log.PromptCache.InputTokens)
+}
+
 func TestOpenAIResponsesWebSocket_PassthroughUsageLogInfersReasoningFromInitialRequestModel(t *testing.T) {
 	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
 		firstPayload: `{"type":"response.create","model":"gpt-5.4-xhigh","stream":false}`,
@@ -2186,6 +2197,7 @@ func TestOpenAIWSNativeCompactionPreservedAcrossFailover(t *testing.T) {
 
 type openAIResponsesWSUsageLogCase struct {
 	simpleModeRejectAtRead int64
+	promptCacheEnabled     bool
 	compositeResolver      *service.CompositeRouteResolver
 	accountPlatform        string
 	closeReason            string
@@ -3331,6 +3343,9 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	if tc.promptCacheEnabled {
+		cfg.PromptCache = config.PromptCacheConfig{Enabled: true, Metrics: true, StickyTTL: 600, MinTokens: 1024}
+	}
 
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: account}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, turnCount)}

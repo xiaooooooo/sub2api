@@ -895,6 +895,18 @@ func (_u *UsageLogUpdate) ClearImageSizeSource() *UsageLogUpdate {
 	return _u
 }
 
+// SetPromptCache sets the "prompt_cache" field.
+func (_u *UsageLogUpdate) SetPromptCache(v map[string]interface{}) *UsageLogUpdate {
+	_u.mutation.SetPromptCache(v)
+	return _u
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (_u *UsageLogUpdate) ClearPromptCache() *UsageLogUpdate {
+	_u.mutation.ClearPromptCache()
+	return _u
+}
+
 // SetImageSizeBreakdown sets the "image_size_breakdown" field.
 func (_u *UsageLogUpdate) SetImageSizeBreakdown(v map[string]int) *UsageLogUpdate {
 	_u.mutation.SetImageSizeBreakdown(v)
@@ -1404,6 +1416,12 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.ImageSizeSourceCleared() {
 		_spec.ClearField(usagelog.FieldImageSizeSource, field.TypeString)
+	}
+	if value, ok := _u.mutation.PromptCache(); ok {
+		_spec.SetField(usagelog.FieldPromptCache, field.TypeJSON, value)
+	}
+	if _u.mutation.PromptCacheCleared() {
+		_spec.ClearField(usagelog.FieldPromptCache, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.ImageSizeBreakdown(); ok {
 		_spec.SetField(usagelog.FieldImageSizeBreakdown, field.TypeJSON, value)
@@ -2463,6 +2481,18 @@ func (_u *UsageLogUpdateOne) ClearImageSizeSource() *UsageLogUpdateOne {
 	return _u
 }
 
+// SetPromptCache sets the "prompt_cache" field.
+func (_u *UsageLogUpdateOne) SetPromptCache(v map[string]interface{}) *UsageLogUpdateOne {
+	_u.mutation.SetPromptCache(v)
+	return _u
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (_u *UsageLogUpdateOne) ClearPromptCache() *UsageLogUpdateOne {
+	_u.mutation.ClearPromptCache()
+	return _u
+}
+
 // SetImageSizeBreakdown sets the "image_size_breakdown" field.
 func (_u *UsageLogUpdateOne) SetImageSizeBreakdown(v map[string]int) *UsageLogUpdateOne {
 	_u.mutation.SetImageSizeBreakdown(v)
@@ -3002,6 +3032,12 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if _u.mutation.ImageSizeSourceCleared() {
 		_spec.ClearField(usagelog.FieldImageSizeSource, field.TypeString)
+	}
+	if value, ok := _u.mutation.PromptCache(); ok {
+		_spec.SetField(usagelog.FieldPromptCache, field.TypeJSON, value)
+	}
+	if _u.mutation.PromptCacheCleared() {
+		_spec.ClearField(usagelog.FieldPromptCache, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.ImageSizeBreakdown(); ok {
 		_spec.SetField(usagelog.FieldImageSizeBreakdown, field.TypeJSON, value)

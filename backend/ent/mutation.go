@@ -44945,6 +44945,7 @@ type UsageLogMutation struct {
 	image_input_size             *string
 	image_output_size            *string
 	image_size_source            *string
+	prompt_cache                 *map[string]interface{}
 	image_size_breakdown         *map[string]int
 	video_count                  *int
 	addvideo_count               *int
@@ -47286,6 +47287,55 @@ func (m *UsageLogMutation) ResetImageSizeSource() {
 	delete(m.clearedFields, usagelog.FieldImageSizeSource)
 }
 
+// SetPromptCache sets the "prompt_cache" field.
+func (m *UsageLogMutation) SetPromptCache(value map[string]interface{}) {
+	m.prompt_cache = &value
+}
+
+// PromptCache returns the value of the "prompt_cache" field in the mutation.
+func (m *UsageLogMutation) PromptCache() (r map[string]interface{}, exists bool) {
+	v := m.prompt_cache
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPromptCache returns the old "prompt_cache" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldPromptCache(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPromptCache is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPromptCache requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPromptCache: %w", err)
+	}
+	return oldValue.PromptCache, nil
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (m *UsageLogMutation) ClearPromptCache() {
+	m.prompt_cache = nil
+	m.clearedFields[usagelog.FieldPromptCache] = struct{}{}
+}
+
+// PromptCacheCleared returns if the "prompt_cache" field was cleared in this mutation.
+func (m *UsageLogMutation) PromptCacheCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldPromptCache]
+	return ok
+}
+
+// ResetPromptCache resets all changes to the "prompt_cache" field.
+func (m *UsageLogMutation) ResetPromptCache() {
+	m.prompt_cache = nil
+	delete(m.clearedFields, usagelog.FieldPromptCache)
+}
+
 // SetImageSizeBreakdown sets the "image_size_breakdown" field.
 func (m *UsageLogMutation) SetImageSizeBreakdown(value map[string]int) {
 	m.image_size_breakdown = &value
@@ -47751,7 +47801,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 49)
+	fields := make([]string, 0, 50)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -47881,6 +47931,9 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.image_size_source != nil {
 		fields = append(fields, usagelog.FieldImageSizeSource)
 	}
+	if m.prompt_cache != nil {
+		fields = append(fields, usagelog.FieldPromptCache)
+	}
 	if m.image_size_breakdown != nil {
 		fields = append(fields, usagelog.FieldImageSizeBreakdown)
 	}
@@ -47993,6 +48046,8 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.ImageOutputSize()
 	case usagelog.FieldImageSizeSource:
 		return m.ImageSizeSource()
+	case usagelog.FieldPromptCache:
+		return m.PromptCache()
 	case usagelog.FieldImageSizeBreakdown:
 		return m.ImageSizeBreakdown()
 	case usagelog.FieldVideoCount:
@@ -48100,6 +48155,8 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldImageOutputSize(ctx)
 	case usagelog.FieldImageSizeSource:
 		return m.OldImageSizeSource(ctx)
+	case usagelog.FieldPromptCache:
+		return m.OldPromptCache(ctx)
 	case usagelog.FieldImageSizeBreakdown:
 		return m.OldImageSizeBreakdown(ctx)
 	case usagelog.FieldVideoCount:
@@ -48421,6 +48478,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetImageSizeSource(v)
+		return nil
+	case usagelog.FieldPromptCache:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPromptCache(v)
 		return nil
 	case usagelog.FieldImageSizeBreakdown:
 		v, ok := value.(map[string]int)
@@ -48830,6 +48894,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldImageSizeSource) {
 		fields = append(fields, usagelog.FieldImageSizeSource)
 	}
+	if m.FieldCleared(usagelog.FieldPromptCache) {
+		fields = append(fields, usagelog.FieldPromptCache)
+	}
 	if m.FieldCleared(usagelog.FieldImageSizeBreakdown) {
 		fields = append(fields, usagelog.FieldImageSizeBreakdown)
 	}
@@ -48909,6 +48976,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldImageSizeSource:
 		m.ClearImageSizeSource()
+		return nil
+	case usagelog.FieldPromptCache:
+		m.ClearPromptCache()
 		return nil
 	case usagelog.FieldImageSizeBreakdown:
 		m.ClearImageSizeBreakdown()
@@ -49055,6 +49125,9 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldImageSizeSource:
 		m.ResetImageSizeSource()
+		return nil
+	case usagelog.FieldPromptCache:
+		m.ResetPromptCache()
 		return nil
 	case usagelog.FieldImageSizeBreakdown:
 		m.ResetImageSizeBreakdown()

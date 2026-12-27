@@ -1349,6 +1349,8 @@ export default {
       loadFactor: '负载因子',
       loadFactorHint: '提高负载因子可以提高对账号的调度频率',
       priority: '优先级',
+      cacheDomain: '缓存域',
+      cacheDomainHint: '仅共享同一上游缓存的密钥填写相同名称。留空按账号隔离。',
       priorityHint: '优先级越小的账号优先使用',
       billingRateMultiplier: '账号计费倍率',
       billingRateMultiplierHint: '0 表示不计费，仅影响账号计费',

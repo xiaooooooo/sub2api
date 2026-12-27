@@ -3412,6 +3412,11 @@
           />
           <p class="input-hint">{{ t('admin.accounts.priorityHint') }}</p>
         </div>
+        <div v-if="['apikey', 'bedrock', 'service_account'].includes(form.type)">
+          <label class="input-label" for="account-cache-domain">{{ t('admin.accounts.cacheDomain') }}</label>
+          <input id="account-cache-domain" v-model.trim="cacheDomain" class="input" maxlength="128" placeholder="anthropic-org-a" />
+          <p class="input-hint">{{ t('admin.accounts.cacheDomainHint') }}</p>
+        </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
           <input v-model.number="form.rate_multiplier" type="number" min="0" step="0.001" class="input" />
@@ -4529,8 +4534,13 @@ const oauthStepTitle = computed(() => {
 const upstreamRequestIdHeader = ref('')
 const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
   const name = upstreamRequestIdHeader.value.trim()
-  if (!name) return extra
-  return { ...(extra || {}), upstream_request_id_header: name }
+  const domain = cacheDomain.value.trim()
+  if (!name && !domain) return extra
+  return {
+    ...extra,
+    ...(domain ? { cache_domain: domain } : {}),
+    ...(name ? { upstream_request_id_header: name } : {})
+  }
 }
 
 const baseUrlHint = computed(() => {
@@ -5394,6 +5404,7 @@ const tempUnschedPresets = computed(() => [
   }
 ])
 
+const cacheDomain = ref('')
 const form = reactive({
   name: '',
   notes: '',
@@ -6010,6 +6021,7 @@ const resetForm = () => {
   form.proxy_id = null
   form.concurrency = 10
   form.load_factor = null
+  cacheDomain.value = ''
   form.priority = 1
   form.rate_multiplier = 1
   form.group_ids = []

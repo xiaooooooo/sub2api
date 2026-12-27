@@ -470,6 +470,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 
 	// 3) select account (sticky session based on request body)
 	// 优先使用 Gemini CLI 的会话标识（privileged-user-id + tmp 目录哈希）
+	defer h.gatewayService.BeginPromptCache(c, apiKey, modelName, body)()
 	sessionHash := ""
 	if cachedContentBinding == nil {
 		sessionHash = extractGeminiCLISessionHash(c, body)
@@ -786,6 +787,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		} else {
 			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
 		}
+		service.FinishPromptAttempt(c.Request.Context(), account, result, err)
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
 		}

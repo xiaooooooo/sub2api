@@ -293,6 +293,63 @@ The `curl` response should show an HTTP/2 status line. These Nginx settings
 only cover the client-to-Nginx and Nginx-to-Sub2API hops. The connection pool
 from Sub2API to each upstream API is configured by the application.
 
+### Prompt cache routing and migrations
+
+Prompt-cache routing is disabled by default. Enable it only after verifying the
+upstream provider and channel support the fields being used. The main settings
+are under `prompt_cache` in `config.yaml` or the corresponding
+`PROMPT_CACHE_*` environment variables. `domain_routing`, `model_pinning`,
+`tools_sort`, `sticky_ttl`, `anthropic_auto`, and `openai_auto` control the
+routing and normalization features. OpenAI automatic `prompt_cache_key`
+injection also requires the channel feature allowlist
+`features_config.prompt_cache.openai_auto: true`. Anthropic automatic
+breakpoints are applied only when the request has no existing
+`cache_control` field and the configured token threshold is met.
+
+Channel overrides use `features_config.prompt_cache`. Group-specific values
+can be nested under `groups` with the group ID as the key. Group values take
+precedence over channel values, which take precedence over the global
+`prompt_cache` configuration. Supported overrides include `enabled`,
+`domain_routing`, `model_pinning`, `tools_sort`, `anthropic_auto`,
+`anthropic_ttl`, `openai_auto`, `overflow`, `circuit_failures`,
+`cold_anchor`, `cold_wait`, `cold_wait_max_ms`, `sticky_ttl`, `min_tokens`,
+`model_min_tokens`, and `metrics`. Setting `enabled: true` at channel or group
+scope can enable the feature while the global setting remains disabled.
+
+Set `accounts.extra.cache_domain` to the provider organization, project, or
+region that shares a cache. An empty value falls back to the account ID. The
+router pins a sticky request to the resolved upstream model and keeps normal
+priority, health, weight, and concurrency scheduling inside that domain. A 429
+may overflow for the current request without replacing the sticky binding. A
+binding changes after the configured circuit threshold of hard failures.
+Mixed priority tiers that contain OAuth and API-key accounts keep the existing
+mixed-account scheduler behavior. Use separate groups when every eligible
+account in a tier must participate in cache-domain routing.
+
+The migration adds the nullable `usage_logs.prompt_cache` JSONB column. Apply
+`backend/migrations/254_prompt_cache_metrics.sql` through the normal migration
+process. The rollback script is `deploy/rollback/prompt_cache_metrics.sql`.
+Back up PostgreSQL before applying either script and do not run the rollback
+script as part of an ordinary application update.
+
+The JSONB usage record contains `cache_domain`, `resolved_model`,
+`sticky_hit`, `overflow_used`, `tools_sorted`, `auto_cache_breakpoint`,
+`auto_prompt_cache_key`, token counters, and `ttft_ms`. `sticky_hit` describes
+the routing binding and does not by itself prove that a provider returned a
+cache read. Provider usage fields remain the source of truth for billing.
+
+For shared routing across application replicas, use the same Redis instance and
+key prefix. If Redis is unavailable, the process-local sharded LRU is a bounded
+fallback and bindings are not guaranteed to remain consistent across replicas.
+
+When Nginx or EdgeOne is in front of the API, preserve `session_id`,
+`x-claude-session-id`, and `prompt_cache_key` headers. Nginx requires
+`underscores_in_headers on;`. Keep SSE responses unbuffered with
+`proxy_buffering off`, `proxy_cache off`, `gzip off`, and
+`X-Accel-Buffering: no` from the application. EdgeOne may serve browser traffic
+while API clients bypass it, but the API hostname used by those clients must
+still reach the same Sub2API instance and preserve these headers.
+
 ### Database Migration Notes (PostgreSQL)
 
 - Migrations are applied in lexicographic order (e.g. `001_...sql`, `002_...sql`).

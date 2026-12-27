@@ -310,6 +310,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		UserAgent: c.GetHeader("User-Agent"),
 		APIKeyID:  apiKey.ID,
 	}
+	defer h.gatewayService.BeginPromptCache(c, apiKey, reqModel, body)()
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// [DEBUG-STICKY] 打印会话 hash 生成结果
@@ -541,6 +542,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			} else {
 				result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
 			}
+			service.FinishPromptAttempt(c.Request.Context(), account, result, err)
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -1149,6 +1151,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			} else {
 				result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
 			}
+			service.FinishPromptAttempt(c.Request.Context(), account, result, err)
 			nonStreamDrain.noteForward(account, result, err)
 
 			// 兜底释放串行锁（正常情况已通过回调提前释放）

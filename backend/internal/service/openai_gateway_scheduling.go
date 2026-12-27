@@ -1272,6 +1272,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	preferLowUpstreamRate := useUpstreamTokenCost && s.isOpenAILowUpstreamRatePriorityEnabled(ctx)
+	if promptRouting(ctx, groupID) != nil {
+		sessionHash = ""
+	}
 	selectTier := func(tierCtx context.Context) (*AccountSelectionResult, error) {
 		return s.selectLegacyAccountTier(tierCtx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, requiredCapability, preferLowUpstreamRate, requiredTransport)
 	}
@@ -1281,7 +1284,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 	// Direct callers do not pass through the scheduler's outer priority loop.
 	selection, _, err := s.selectByAccountPriority(ctx, OpenAIAccountScheduleRequest{
-		GroupID: groupID, Platform: platform, SessionHash: sessionHash,
+		GroupID: groupID, Platform: platform, SessionHash: sessionHash, RequestedModel: requestedModel,
 		ExcludedIDs: excludedIDs, RequiredCapability: requiredCapability, RequiredTransport: requiredTransport,
 	}, func(tierCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 		result, err := selectTier(tierCtx)

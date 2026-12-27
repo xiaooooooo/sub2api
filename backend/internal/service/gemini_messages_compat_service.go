@@ -777,7 +777,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			break
 		}
 
-		if resp.StatusCode >= 400 && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
+		if resp.StatusCode >= 400 && !promptCacheShouldFailover429(ctx, account, resp.StatusCode) && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			// Don't treat insufficient-scope as transient.
@@ -1292,7 +1292,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			break
 		}
 
-		if resp.StatusCode >= 400 && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
+		if resp.StatusCode >= 400 && !promptCacheShouldFailover429(ctx, account, resp.StatusCode) && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			// Don't treat insufficient-scope as transient.
@@ -4266,43 +4266,27 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 }
 
 func normalizeGeminiRequestForAIStudio(body []byte) []byte {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return body
-	}
-
-	tools, ok := payload["tools"].([]any)
-	if !ok || len(tools) == 0 {
-		return body
-	}
-
-	modified := false
-	for _, rawTool := range tools {
-		tool, ok := rawTool.(map[string]any)
-		if !ok {
-			continue
+	var edits []jsonSpanEdit
+	parseRawJSONView(body).Get("tools").ForEach(func(_, tool gjson.Result) bool {
+		if !tool.IsObject() || tool.Get("google_search").Exists() {
+			return true
 		}
-		googleSearch, ok := tool["googleSearch"]
-		if !ok {
-			continue
+		tool.ForEach(func(k, _ gjson.Result) bool {
+			if k.Str == "googleSearch" {
+				if edit, ok := newJSONSpanEdit(k, `"google_search"`); ok {
+					edits = append(edits, edit)
+				}
+			}
+			return true
+		})
+		return true
+	})
+	if len(edits) > 0 {
+		if updated, ok := applyJSONSpanEdits(body, edits); ok {
+			return updated
 		}
-		if _, exists := tool["google_search"]; exists {
-			continue
-		}
-		tool["google_search"] = googleSearch
-		delete(tool, "googleSearch")
-		modified = true
 	}
-
-	if !modified {
-		return body
-	}
-
-	normalized, err := json.Marshal(payload)
-	if err != nil {
-		return body
-	}
-	return normalized
+	return body
 }
 
 func isClaudeWebSearchToolMap(tool map[string]any) bool {

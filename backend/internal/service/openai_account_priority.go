@@ -42,7 +42,9 @@ func (tier *openAIAccountPriorityTier) promotedOwner(accountID int64) int64 {
 }
 
 func openAIAccountPriorityTiers(accounts []Account, stickyID int64) []openAIAccountPriorityTier {
-	groups := accountPriorityTiers(accounts)
+	return openAIPriorityGroups(accountPriorityTiers(accounts), stickyID)
+}
+func openAIPriorityGroups(groups [][]Account, stickyID int64) []openAIAccountPriorityTier {
 	if len(groups) == 0 {
 		return []openAIAccountPriorityTier{{}}
 	}
@@ -107,13 +109,18 @@ func (s *OpenAIGatewayService) selectByAccountPriority(ctx context.Context, req 
 		return nil, OpenAIAccountScheduleDecision{}, err
 	}
 	var stickyID int64
-	if hasMultipleAccountPriorities(accounts) {
+	router := promptRouting(ctx, req.GroupID)
+	groups := router.tiers(ctx, accountPriorityTiers(accounts), req.RequestedModel, req.ExcludedIDs)
+	if len(groups) == 0 && len(accounts) > 0 {
+		return nil, OpenAIAccountScheduleDecision{}, ErrNoAvailableAccounts
+	}
+	if router == nil && hasMultipleAccountPriorities(accounts) {
 		stickyID = s.priorityStickyOwner(ctx, req, accounts)
 	}
 	var waiting *AccountSelectionResult
 	var waitDecision, decision OpenAIAccountScheduleDecision
 	var lastErr error
-	for _, tier := range openAIAccountPriorityTiers(accounts, stickyID) {
+	for _, tier := range openAIPriorityGroups(groups, stickyID) {
 		if ctx.Err() != nil {
 			return nil, decision, ctx.Err()
 		}

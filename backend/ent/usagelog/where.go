@@ -2365,6 +2365,16 @@ func ImageSizeSourceContainsFold(v string) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldContainsFold(FieldImageSizeSource, v))
 }
 
+// PromptCacheIsNil applies the IsNil predicate on the "prompt_cache" field.
+func PromptCacheIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldPromptCache))
+}
+
+// PromptCacheNotNil applies the NotNil predicate on the "prompt_cache" field.
+func PromptCacheNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldPromptCache))
+}
+
 // ImageSizeBreakdownIsNil applies the IsNil predicate on the "image_size_breakdown" field.
 func ImageSizeBreakdownIsNil() predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldIsNull(FieldImageSizeBreakdown))

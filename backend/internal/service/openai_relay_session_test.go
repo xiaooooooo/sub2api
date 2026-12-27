@@ -89,6 +89,28 @@ func TestOpenAIRelaySessionWireBody(t *testing.T) {
 	require.Equal(t, body, wire)
 }
 
+func TestOpenAIPassthroughAppliesPromptCachePreparation(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set("api_key", &APIKey{ID: 10})
+	svc := &OpenAIGatewayService{cfg: &config.Config{
+		PromptCache: config.PromptCacheConfig{Enabled: true, OpenAIAuto: true, MinTokens: 1024, StickyTTL: 600},
+	}}
+	account := &Account{ID: 42, Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"base_url": "https://example.com/v1"}}
+	body := []byte(`{"model":"gpt-5.4","instructions":"` + strings.Repeat("stable prefix ", 300) + `","input":"question"}`)
+	group := int64(24)
+	end := svc.BeginPromptCache(c, &APIKey{ID: 10, UserID: 1, GroupID: &group}, "gpt-5.4", body)
+	defer end()
+	promptFrom(c.Request.Context()).applyOverrides(map[string]any{"openai_auto": true}, "gpt-5.4")
+
+	req, err := svc.buildUpstreamRequestOpenAIPassthrough(c.Request.Context(), c, account, body, "token")
+	require.NoError(t, err)
+	wire, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	require.NoError(t, req.Body.Close())
+	require.NotEmpty(t, gjson.GetBytes(wire, "prompt_cache_key").String())
+}
+
 func TestOpenAIRelaySessionPrefix(t *testing.T) {
 	first := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"}]}`)
 	later := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}`)

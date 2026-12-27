@@ -109,6 +109,8 @@ type UsageLog struct {
 	ImageOutputSize *string `json:"image_output_size,omitempty"`
 	// ImageSizeSource holds the value of the "image_size_source" field.
 	ImageSizeSource *string `json:"image_size_source,omitempty"`
+	// PromptCache holds the value of the "prompt_cache" field.
+	PromptCache map[string]interface{} `json:"prompt_cache,omitempty"`
 	// ImageSizeBreakdown holds the value of the "image_size_breakdown" field.
 	ImageSizeBreakdown map[string]int `json:"image_size_breakdown,omitempty"`
 	// 视频生成数量；>0 表示本行是视频生成用量
@@ -204,7 +206,7 @@ func (*UsageLog) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case usagelog.FieldImageSizeBreakdown:
+		case usagelog.FieldPromptCache, usagelog.FieldImageSizeBreakdown:
 			values[i] = new([]byte)
 		case usagelog.FieldUpstreamModelMismatch, usagelog.FieldLongContextBillingApplied, usagelog.FieldStream, usagelog.FieldCacheTTLOverridden:
 			values[i] = new(sql.NullBool)
@@ -514,6 +516,14 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 				_m.ImageSizeSource = new(string)
 				*_m.ImageSizeSource = value.String
 			}
+		case usagelog.FieldPromptCache:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field prompt_cache", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.PromptCache); err != nil {
+					return fmt.Errorf("unmarshal field prompt_cache: %w", err)
+				}
+			}
 		case usagelog.FieldImageSizeBreakdown:
 			if value, ok := values[i].(*[]byte); !ok {
 				return fmt.Errorf("unexpected type %T for field image_size_breakdown", values[i])
@@ -781,6 +791,9 @@ func (_m *UsageLog) String() string {
 		builder.WriteString("image_size_source=")
 		builder.WriteString(*v)
 	}
+	builder.WriteString(", ")
+	builder.WriteString("prompt_cache=")
+	builder.WriteString(fmt.Sprintf("%v", _m.PromptCache))
 	builder.WriteString(", ")
 	builder.WriteString("image_size_breakdown=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ImageSizeBreakdown))

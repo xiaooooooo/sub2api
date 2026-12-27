@@ -589,6 +589,12 @@ func (_c *UsageLogCreate) SetNillableImageSizeSource(v *string) *UsageLogCreate 
 	return _c
 }
 
+// SetPromptCache sets the "prompt_cache" field.
+func (_c *UsageLogCreate) SetPromptCache(v map[string]interface{}) *UsageLogCreate {
+	_c.mutation.SetPromptCache(v)
+	return _c
+}
+
 // SetImageSizeBreakdown sets the "image_size_breakdown" field.
 func (_c *UsageLogCreate) SetImageSizeBreakdown(v map[string]int) *UsageLogCreate {
 	_c.mutation.SetImageSizeBreakdown(v)
@@ -1160,6 +1166,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ImageSizeSource(); ok {
 		_spec.SetField(usagelog.FieldImageSizeSource, field.TypeString, value)
 		_node.ImageSizeSource = &value
+	}
+	if value, ok := _c.mutation.PromptCache(); ok {
+		_spec.SetField(usagelog.FieldPromptCache, field.TypeJSON, value)
+		_node.PromptCache = value
 	}
 	if value, ok := _c.mutation.ImageSizeBreakdown(); ok {
 		_spec.SetField(usagelog.FieldImageSizeBreakdown, field.TypeJSON, value)
@@ -2075,6 +2085,24 @@ func (u *UsageLogUpsert) UpdateImageSizeSource() *UsageLogUpsert {
 // ClearImageSizeSource clears the value of the "image_size_source" field.
 func (u *UsageLogUpsert) ClearImageSizeSource() *UsageLogUpsert {
 	u.SetNull(usagelog.FieldImageSizeSource)
+	return u
+}
+
+// SetPromptCache sets the "prompt_cache" field.
+func (u *UsageLogUpsert) SetPromptCache(v map[string]interface{}) *UsageLogUpsert {
+	u.Set(usagelog.FieldPromptCache, v)
+	return u
+}
+
+// UpdatePromptCache sets the "prompt_cache" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdatePromptCache() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldPromptCache)
+	return u
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (u *UsageLogUpsert) ClearPromptCache() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldPromptCache)
 	return u
 }
 
@@ -3092,6 +3120,27 @@ func (u *UsageLogUpsertOne) UpdateImageSizeSource() *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) ClearImageSizeSource() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearImageSizeSource()
+	})
+}
+
+// SetPromptCache sets the "prompt_cache" field.
+func (u *UsageLogUpsertOne) SetPromptCache(v map[string]interface{}) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPromptCache(v)
+	})
+}
+
+// UpdatePromptCache sets the "prompt_cache" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdatePromptCache() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePromptCache()
+	})
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (u *UsageLogUpsertOne) ClearPromptCache() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPromptCache()
 	})
 }
 
@@ -4290,6 +4339,27 @@ func (u *UsageLogUpsertBulk) UpdateImageSizeSource() *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) ClearImageSizeSource() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearImageSizeSource()
+	})
+}
+
+// SetPromptCache sets the "prompt_cache" field.
+func (u *UsageLogUpsertBulk) SetPromptCache(v map[string]interface{}) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPromptCache(v)
+	})
+}
+
+// UpdatePromptCache sets the "prompt_cache" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdatePromptCache() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePromptCache()
+	})
+}
+
+// ClearPromptCache clears the value of the "prompt_cache" field.
+func (u *UsageLogUpsertBulk) ClearPromptCache() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPromptCache()
 	})
 }
 

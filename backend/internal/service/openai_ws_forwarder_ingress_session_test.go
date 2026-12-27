@@ -109,6 +109,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	cfg.PromptCache.Enabled = true
+	cfg.PromptCache.OpenAIAuto = true
+	cfg.PromptCache.DomainRouting = true
+	cfg.PromptCache.ModelPinning = true
+	cfg.PromptCache.StickyTTL = 600
+	cfg.PromptCache.MinTokens = 1024
 
 	captureConn := &openAIWSCaptureConn{
 		events: [][]byte{
@@ -173,6 +179,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 		req.Header = req.Header.Clone()
 		req.Header.Set("User-Agent", "unit-test-agent/1.0")
 		ginCtx.Request = req
+		groupID := int64(24)
+		apiKey := &APIKey{UserID: 700, GroupID: &groupID}
 
 		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		msgType, firstMessage, readErr := conn.Read(readCtx)
@@ -185,8 +193,11 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 			serverErrCh <- errors.New("unsupported websocket client message type")
 			return
 		}
+		endPromptCache := svc.BeginPromptCache(ginCtx, apiKey, "gpt-5.1", firstMessage)
+		defer endPromptCache()
+		promptFrom(ginCtx.Request.Context()).allowOpenAI = true
 
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(ginCtx.Request.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
 	}))
 	defer wsServer.Close()
 
@@ -212,7 +223,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 		return message
 	}
 
-	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false}`)
+	stablePrefix := strings.Repeat("stable-prefix ", 300)
+	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"instructions":"` + stablePrefix + `","input":"first turn"}`)
 	firstTurnImageEvent := readMessage()
 	require.Equal(t, "response.output_item.done", gjson.GetBytes(firstTurnImageEvent, "type").String())
 	require.Equal(t, "completed", gjson.GetBytes(firstTurnImageEvent, "item.status").String())
@@ -221,7 +233,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	require.Equal(t, "response.completed", gjson.GetBytes(firstTurnEvent, "type").String())
 	require.Equal(t, "resp_ingress_turn_1", gjson.GetBytes(firstTurnEvent, "response.id").String())
 
-	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_ingress_turn_1"}`)
+	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_ingress_turn_1","instructions":"` + stablePrefix + `","input":"second turn"}`)
 	secondTurnEvent := readMessage()
 	require.Equal(t, "response.completed", gjson.GetBytes(secondTurnEvent, "type").String())
 	require.Equal(t, "resp_ingress_turn_2", gjson.GetBytes(secondTurnEvent, "response.id").String())
@@ -241,6 +253,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	require.Equal(t, int64(1), metrics.AcquireTotal, "同一 ingress 会话多 turn 应只获取一次上游 lease")
 	require.Equal(t, 1, captureDialer.DialCount(), "同一 ingress 会话应保持同一上游连接")
 	require.Len(t, captureConn.writes, 2, "应向同一上游连接发送两轮 response.create")
+	firstCacheKey, _ := captureConn.writes[0]["prompt_cache_key"].(string)
+	secondCacheKey, _ := captureConn.writes[1]["prompt_cache_key"].(string)
+	require.NotEmpty(t, firstCacheKey, "首轮应自动生成 prompt_cache_key")
+	require.Equal(t, firstCacheKey, secondCacheKey, "后续轮次应复用同一个 prompt_cache_key")
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_LeaseLossSendsRetryClose(t *testing.T) {

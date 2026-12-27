@@ -167,6 +167,21 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
+  it('仅在启用缓存域批量修改时提交 cache_domain', async () => {
+    const wrapper = mountModal()
+
+    expect(wrapper.get('#bulk-cache-domain').element.hasAttribute('disabled')).toBe(true)
+    await wrapper.get('input[aria-controls="bulk-cache-domain"]').setValue(true)
+    await wrapper.get('#bulk-cache-domain').setValue('anthropic-org-a')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { cache_domain: 'anthropic-org-a' }
+    })
+    wrapper.unmount()
+  })
+
   it('全部目标为 Grok OAuth 时，官方主机 base_url 作为手动端点切换正常提交', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['grok'],

@@ -1416,3 +1416,21 @@ image_storage:
   presign_expiry_hours: 24
   # 当上游返回的是图片 url 时，下载该图片再转存的字节上限（默认 32MB）
   max_download_bytes: 33554432
+
+# Prompt cache for API key routes. OpenAI keys and 1h TTL require explicit channel permission.
+prompt_cache:
+  enabled: false
+  domain_routing: true
+  model_pinning: true
+  tools_sort: true
+  sticky_ttl: 600
+  anthropic_auto: true
+  min_tokens: 1024
+  anthropic_ttl: "5m"
+  openai_auto: true
+  overflow: true
+  circuit_failures: 3
+  cold_anchor: true
+  cold_wait: false
+  cold_wait_max_ms: 300
+  metrics: true

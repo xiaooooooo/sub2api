@@ -832,6 +832,14 @@
         </div>
       </div>
 
+      <div>
+        <label class="input-label flex gap-2">
+          <input v-model="enableCacheDomain" type="checkbox" aria-controls="bulk-cache-domain" />
+          {{ t('admin.accounts.cacheDomain') }}
+        </label>
+        <input id="bulk-cache-domain" v-model.trim="cacheDomain" :disabled="!enableCacheDomain" class="input" maxlength="128" :aria-label="t('admin.accounts.cacheDomain')" />
+        <p class="input-hint">{{ t('admin.accounts.cacheDomainHint') }}</p>
+      </div>
       <!-- Concurrency & Priority -->
       <div class="grid grid-cols-2 gap-4 border-t border-gray-200 pt-4 dark:border-dark-600 lg:grid-cols-4">
         <div>
@@ -1850,6 +1858,8 @@ const enableHeaderOverride = ref(false)
 const enableProxy = ref(false)
 const enableConcurrency = ref(false)
 const enableLoadFactor = ref(false)
+const enableCacheDomain = ref(false)
+const cacheDomain = ref('')
 const enablePriority = ref(false)
 const enableRateMultiplier = ref(false)
 const enableStatus = ref(false)
@@ -2184,6 +2194,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     updates.load_factor = (lf != null && !Number.isNaN(lf) && lf > 0) ? lf : 0
   }
 
+  if (enableCacheDomain.value) ensureExtra().cache_domain = cacheDomain.value.trim()
   if (enablePriority.value) {
     updates.priority = priority.value
   }
@@ -2491,6 +2502,7 @@ const handleSubmit = async () => {
     enableProxy.value ||
     enableConcurrency.value ||
     enableLoadFactor.value ||
+    enableCacheDomain.value ||
     enablePriority.value ||
     enableRateMultiplier.value ||
     enableStatus.value ||
@@ -2640,6 +2652,8 @@ watch(
       enableProxy.value = false
       enableConcurrency.value = false
       enableLoadFactor.value = false
+      enableCacheDomain.value = false
+      cacheDomain.value = ''
       enablePriority.value = false
       enableRateMultiplier.value = false
       enableStatus.value = false

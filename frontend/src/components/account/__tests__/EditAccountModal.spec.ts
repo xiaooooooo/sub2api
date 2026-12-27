@@ -1538,6 +1538,23 @@ describe('EditAccountModal', () => {
     expect(payload?.rate_multiplier).toBe(1)
   })
 
+  it('updates the cache domain while preserving existing extra fields', async () => {
+    const account = buildAccount()
+    account.extra = { cache_domain: 'openai-org-old', retained_flag: true }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    const wrapper = mountModal(account)
+
+    await wrapper.get('#account-cache-domain').setValue('openai-org-new')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      cache_domain: 'openai-org-new',
+      retained_flag: true
+    })
+    wrapper.unmount()
+  })
+
   it('disabling only rate sync keeps automatic probing enabled', async () => {
     const account = buildAccount()
     account.extra = {

@@ -799,6 +799,7 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	usageLog := usageLogFromServiceUser(l)
 	usageLog.UpstreamEndpoint = l.UpstreamEndpoint
 	return &AdminUsageLog{
+		PromptCache:             l.PromptCache,
 		UsageLog:                usageLog,
 		StreamTiming:            l.RecentStreamTiming(),
 		UpstreamModel:           l.UpstreamModel,

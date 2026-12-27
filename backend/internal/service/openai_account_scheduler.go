@@ -2462,6 +2462,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBySize(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	if promptRouting(ctx, groupID) != nil {
+		sessionHash = ""
+	}
 	var initialStickyAccountID int64
 	if strings.TrimSpace(sessionHash) != "" && openAIImageSizeRoutingUsesPreference(ctx) {
 		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil {
@@ -2470,7 +2473,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBySize(
 	}
 	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
 	return s.selectByAccountPriority(ctx, OpenAIAccountScheduleRequest{
-		GroupID: groupID, Platform: platform, SessionHash: sessionHash,
+		GroupID: groupID, Platform: platform, SessionHash: sessionHash, RequestedModel: requestedModel,
 		ExcludedIDs: excludedIDs, RequiredCapability: requiredCapability, RequiredImageCapability: requiredImageCapability, RequiredTransport: requiredTransport,
 	}, func(tierCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 		return selectOpenAIAccountByImageSizePasses(tierCtx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {

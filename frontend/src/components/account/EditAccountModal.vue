@@ -1984,6 +1984,11 @@
           />
           <p class="input-hint">{{ t('admin.accounts.priorityHint') }}</p>
         </div>
+        <div v-if="['apikey', 'bedrock', 'service_account'].includes(account.type)">
+          <label class="input-label" for="account-cache-domain">{{ t('admin.accounts.cacheDomain') }}</label>
+          <input id="account-cache-domain" v-model.trim="cacheDomain" class="input" maxlength="128" placeholder="anthropic-org-a" />
+          <p class="input-hint">{{ t('admin.accounts.cacheDomainHint') }}</p>
+        </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
           <input
@@ -4811,6 +4816,7 @@ const mixedChannelWarningMessageText = computed(() => {
   return mixedChannelWarningRawMessage.value
 })
 
+const cacheDomain = ref('')
 const form = reactive({
   name: '',
   notes: '',
@@ -4945,6 +4951,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.proxy_id = newAccount.proxy_id
   form.concurrency = newAccount.concurrency
   form.load_factor = newAccount.load_factor ?? null
+  cacheDomain.value = String(newAccount.extra?.cache_domain ?? '')
   form.priority = newAccount.priority
   form.rate_multiplier = newAccount.rate_multiplier ?? 1
   form.status = (newAccount.status === 'active' || newAccount.status === 'inactive' || newAccount.status === 'error')
@@ -6913,6 +6920,10 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
+    if (cacheDomain.value !== String(props.account.extra?.cache_domain ?? '')) {
+      const extra = (updatePayload.extra ?? props.account.extra ?? {}) as Record<string, unknown>
+      updatePayload.extra = { ...extra, cache_domain: cacheDomain.value.trim() }
+    }
     if (
       updatePayload.extra &&
       typeof updatePayload.extra === 'object' &&

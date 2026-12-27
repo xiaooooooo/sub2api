@@ -614,8 +614,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 		return nil, normalizeErr
 	}
+	body = preparePrompt(ctx, account, body, "openai")
 
-	_, relayID := s.relaySession(c, account, targetURL, body, true)
+	body, relayID := s.relaySession(c, account, targetURL, body, true)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
