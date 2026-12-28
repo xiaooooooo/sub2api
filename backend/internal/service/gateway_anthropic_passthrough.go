@@ -755,10 +755,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
-				if anthropicDataHasOutput(trimmed) {
+				if firstTokenMs == nil && !isPingEvent && anthropicDataHasOutput(trimmed) {
 					recordGatewayFirstSSE(resp)
-				}
-				if firstTokenMs == nil && anthropicDataHasOutput(trimmed) {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}

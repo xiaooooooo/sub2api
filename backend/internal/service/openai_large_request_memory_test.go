@@ -117,6 +117,43 @@ func checkStoreFalseInputOffset(t *testing.T, precedingField string) {
 	require.Equal(t, "9007199254740993", got.Get("opaque").Raw)
 }
 
+func TestForwardImageEditsPreservePromptPrefix(t *testing.T) {
+	const functionTool = `{"type":"function","name":"keep","parameters":{"z":1.2300,"a":9007199254740993}}`
+	const inputText = `{"type":"input_text","text":"describe"}`
+	for _, tc := range []struct {
+		name    string
+		tools   string
+		content string
+	}{
+		{"image tool", functionTool + `,{"type":"image_generation","format":"png"}`, inputText},
+		{"empty input image", functionTool, inputText + `,{"type":"input_image","image_url":"data:image/png;base64,"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5","tools":[` + tc.tools + `],"input":[{"type":"message","role":"user","content":[` + tc.content + `]}]}`)
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","usage":{"input_tokens":1,"output_tokens":1}}`)),
+			}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test"}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			_, err := svc.Forward(t.Context(), c, account, body)
+			require.NoError(t, err)
+			got := parseRawJSONView(upstream.lastBody)
+			require.Equal(t, int64(1), got.Get("input.0.content.#").Int())
+			if tc.tools != functionTool {
+				require.Equal(t, "png", got.Get("tools.1.output_format").String())
+				require.False(t, got.Get("tools.1.format").Exists())
+			}
+			for _, path := range []string{"tools.0", "input.0.content.0"} {
+				require.Equal(t, gjson.GetBytes(body, path).Raw, got.Get(path).Raw, path)
+			}
+		})
+	}
+}
+
 func TestLegacyIngressNativeFastPathKeepsValidation(t *testing.T) {
 	for _, body := range []string{`{"input":[]} trailing`, `{"input":[}`, `[{"input":[]}]`} {
 		_, _, err := normalizeOpenAIResponsesLegacyIngress([]byte(body))

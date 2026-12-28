@@ -1410,21 +1410,28 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
 }
 
-// Late 429s can come from another request or gateway instance. Enforce the
-// longer deadline in storage, including aggregate headers and fallback timers.
-func (s *RateLimitService) set429RateLimit(ctx context.Context, account *Account, resetAt time.Time) (err error) {
+func (s *RateLimitService) set429RateLimit(ctx context.Context, account *Account, resetAt time.Time) error {
+	if account.Platform == PlatformAnthropic {
+		return s.extend429RateLimit(ctx, account, resetAt)
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
+// Late 429s can come from another request or gateway instance. Anthropic
+// windows and fallback timers must never shorten a known reset deadline.
+func (s *RateLimitService) extend429RateLimit(ctx context.Context, account *Account, resetAt time.Time) (err error) {
 	if account.Platform == PlatformAnthropic {
 		// A new rejection may carry only the aggregate reset. Track the write
 		// here so recovery cannot clear it while the repository is updating.
 		id := account.ID
 		s.beginAnthropicWindowWrite(id)
 		defer func() { s.finishAnthropicWindowWrite(id, resetAt, err) }()
-		if repo, ok := s.accountRepo.(accountRateLimitExtender); ok {
-			return repo.SetRateLimitedIfLater(ctx, id, resetAt)
-		}
-		if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
-			return nil
-		}
+	}
+	if repo, ok := s.accountRepo.(accountRateLimitExtender); ok {
+		return repo.SetRateLimitedIfLater(ctx, account.ID, resetAt)
+	}
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		return nil
 	}
 	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
 }
@@ -1439,7 +1446,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	resetAt := time.Now().Add(cooldown)
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.set429RateLimit(ctx, account, resetAt); err != nil {
+	if err := s.extend429RateLimit(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 	}
 }
@@ -1595,6 +1602,10 @@ func shouldPersistAnthropicWindowLimit(account *Account, limit *anthropicWindowL
 
 type accountRateLimitExtender interface {
 	SetRateLimitedIfLater(context.Context, int64, time.Time) error
+}
+
+type modelRateLimitConditionalWriter interface {
+	SetModelRateLimitIfUnchanged(ctx context.Context, observed *Account, scope string, resetAt time.Time, reason string) (bool, error)
 }
 
 // Each publication is immutable. Recovery can remove the exact failed write
@@ -2642,6 +2653,7 @@ func (s *RateLimitService) HandleOpenAICodexSparkRateLimit(ctx context.Context, 
 	if disposition != openAIOAuth429Quota5h && disposition != openAIOAuth429Quota7d {
 		resetAt = nil
 	}
+	var observed *Account
 	if resetAt == nil || !resetAt.After(now) {
 		cooldown, ok := s.get429FallbackCooldown(ctx, account)
 		if !ok || cooldown <= 0 {
@@ -2649,9 +2661,33 @@ func (s *RateLimitService) HandleOpenAICodexSparkRateLimit(ctx context.Context, 
 		}
 		reset := now.Add(cooldown)
 		resetAt = &reset
+		// 兜底时长不得缩短已写入的模型冷却；account 是选号时的快照，需读取最新状态。
+		latest, err := s.accountRepo.GetByID(ctx, account.ID)
+		if err != nil {
+			slog.Warn("openai_codex_spark_model_rate_limit_load_failed", "account_id", account.ID, "model", modelKey, "error", err)
+		}
+		if latest == nil || err != nil {
+			latest = account
+		}
+		if current := latest.modelRateLimitResetAt(modelKey); current != nil && !current.Before(reset) {
+			return true
+		}
+		observed = latest
 	}
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, *resetAt, openAICodexSparkRateLimitReason); err != nil {
+	var err error
+	if repo, ok := s.accountRepo.(modelRateLimitConditionalWriter); ok && observed != nil {
+		// 读取后可能又收到明确的配额重置时间；只对仍是同一条记录的模型写入兜底。
+		var updated bool
+		updated, err = repo.SetModelRateLimitIfUnchanged(ctx, observed, modelKey, *resetAt, openAICodexSparkRateLimitReason)
+		if err == nil && !updated {
+			return true
+		}
+	} else {
+		err = s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, *resetAt, openAICodexSparkRateLimitReason)
+	}
+	if err != nil {
 		slog.Warn("openai_codex_spark_model_rate_limit_set_failed", "account_id", account.ID, "model", modelKey, "error", err)
+		return true
 	}
 	slog.Info("openai_codex_spark_model_rate_limited", "account_id", account.ID, "model", modelKey, "reset_at", *resetAt)
 	return true

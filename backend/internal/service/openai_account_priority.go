@@ -79,6 +79,11 @@ func (s *OpenAIGatewayService) priorityStickyOwner(ctx context.Context, req Open
 			if !accountSupportsOpenAICapabilities(&accounts[i], req.RequiredCapability, req.RequiredImageCapability) {
 				return 0
 			}
+			// An unsupported model alone is a temporary spillover. Do not
+			// preserve an owner already ineligible for other reasons.
+			if !openAISchedulingModelSupported(ctx, &accounts[i], req.RequestedModel, req.RequireCompact) && !s.shouldPreserveStickyForRequest(ctx, &accounts[i], req) {
+				return 0
+			}
 			return id
 		}
 	}

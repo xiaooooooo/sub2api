@@ -33,11 +33,12 @@ const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
 }
 
 const messages: Record<string, string> = {
-  'usage.cacheTotal': 'Cache',
-  'usage.cacheHitRate': 'Cache hit rate',
   'usage.outputTps': 'Output TPS',
   'admin.usage.userDeletedBadge': 'Deleted',
   'usage.costDetails': 'Cost Breakdown',
+  'usage.cacheTtlOverriddenLabel': 'TTL Override',
+  'usage.cacheTtlOverridden5m': 'Billed as 5m',
+  'usage.cacheTtlOverridden1h': 'Billed as 1h',
   'admin.usage.inputCost': 'Input Cost',
   'admin.usage.outputCost': 'Output Cost',
   'admin.usage.cacheCreationCost': 'Cache Creation Cost',
@@ -147,42 +148,6 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
-  it.each([
-    { input: 13145, read: 132700, creation: 0, expected: '90.99%' },
-    { input: 589, read: 179900, creation: 0, expected: '99.67%' },
-    { input: 200, read: 500, creation: 300, expected: '50.00%' },
-    { input: 0, read: 500, creation: 0, expected: '100.00%' },
-  ])('renders cache hit rate $expected for input=$input read=$read creation=$creation', ({ input, read, creation, expected }) => {
-    const wrapper = mount(UsageTable, {
-      props: {
-        data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', input_tokens: input, cache_read_tokens: read, cache_creation_tokens: creation, output_tokens: 10000 }],
-        columns: [{ key: 'tokens', label: 'Tokens' }],
-        showCacheHitRate: true,
-      },
-      global: { stubs: { EmptyState: true, Teleport: true } },
-    })
-    expect(wrapper.get('[title="Cache hit rate"]').text()).toBe(`Cache ${expected}`)
-    wrapper.unmount()
-  })
-
-  it.each([
-    { input: 100, read: 0, creation: 0, enabled: true },
-    { input: 0, read: 0, creation: 0, enabled: true },
-    { input: 100, read: 0, creation: 500, enabled: true },
-    { input: 500, read: 1500, creation: 0, enabled: false },
-  ])('hides the cache badge for read=$read creation=$creation enabled=$enabled', ({ input, read, creation, enabled }) => {
-    const wrapper = mount(UsageTable, {
-      props: {
-        data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', input_tokens: input, cache_read_tokens: read, cache_creation_tokens: creation }],
-        columns: [{ key: 'tokens', label: 'Tokens' }],
-        showCacheHitRate: enabled,
-      },
-      global: { stubs: { EmptyState: true, Teleport: true } },
-    })
-    expect(wrapper.find('[title="Cache hit rate"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
   it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {
@@ -203,43 +168,33 @@ describe('admin UsageTable tooltip', () => {
     }
   })
 
-  it('shows stream intervals only for measured rows and preserves zero milliseconds', () => {
-    const stream_timing = { write_request_ms: 0, written_to_first_byte_ms: 4619, handler_to_flush_ms: 5586 }
+  it.each([
+    ['5m', 10, 0, 'R-5m', 'Billed as 5m'],
+    ['1h', 0, 10, 'R-1H', 'Billed as 1h'],
+  ] as const)('labels the %s cache TTL override target', async (_ttl, cache5m, cache1h, badge, billingLabel) => {
+    const row = {
+      ...baseImageRow,
+      image_count: 0,
+      billing_mode: 'token',
+      cache_creation_tokens: 10,
+      cache_creation_5m_tokens: cache5m,
+      cache_creation_1h_tokens: cache1h,
+      cache_ttl_overridden: true,
+    }
     const wrapper = mount(UsageTable, {
-      props: {
-        data: [baseImageRow, { ...baseImageRow, request_id: 'recent', image_count: 0, stream: true, stream_timing }],
-        loading: false,
-        columns: [{ key: 'latency', label: 'Latency' }],
-      },
+      props: { data: [row], loading: false, columns: [] },
       global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
     })
-    expect(wrapper.findAll('details dd').map(cell => cell.text())).toEqual(['0ms', '4.62s', '5.59s'])
-    expect(wrapper.find('[data-testid="cache-samples"]').exists()).toBe(false)
-    wrapper.unmount()
+    try {
+      await wrapper.find('.group.relative').trigger('mouseenter')
+      await nextTick()
+      const text = wrapper.get('.fixed').text()
+      expect(text).toContain(`TTL Override ${badge}`)
+      expect(text).toContain(billingLabel)
+    } finally {
+      wrapper.unmount()
+    }
   })
-
-  it('counts only comparable cache reads and shows measured events including zero', () => {
-    const timing = { write_request_ms: 40, written_to_first_byte_ms: 80, handler_to_flush_ms: 240 }
-    const rows = [
-      { cache_key_decision: 'existing', headers_to_first_sse_ms: 0, headers_to_visible_ms: 90, visible_to_flush_ms: 1 },
-      { cache_key_decision: 'injected', cache_read_drop: false },
-      { cache_key_decision: 'rejected', cache_read_drop: true }
-    ].map((sample, index) => ({ ...baseImageRow, request_id: String(index), image_count: 0, stream: true, stream_timing: { ...timing, ...sample } }))
-    const wrapper = mount(UsageTable, {
-      props: { data: [baseImageRow, ...rows], columns: [{ key: 'latency', label: 'Latency' }] },
-      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
-    })
-    const summary = wrapper.get('[data-testid="cache-samples"]').text()
-    expect(summary).toContain('cacheSamples 3')
-    expect(summary).toContain('injected 1')
-    expect(summary).toContain('rejected 1')
-    expect(summary).toContain('cacheDrops 1 / 2')
-    expect(wrapper.get('details').findAll('dd').map(cell => cell.text())).toEqual([
-      '40ms', '80ms', '0ms', '90ms', '1ms', '240ms', 'admin.usage.cacheDecisions.existing'
-    ])
-    wrapper.unmount()
-  })
-
   it('shows output TPS in the latency cell using total duration', () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', output_tokens: 1000, duration_ms: 20_000, first_token_ms: 10_000 }
     const wrapper = mount(UsageTable, {

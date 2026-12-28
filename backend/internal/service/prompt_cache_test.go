@@ -468,6 +468,59 @@ func TestPromptCacheGeminiCompatWire(t *testing.T) {
 	}
 }
 
+func TestPromptCacheGemini429Failover(t *testing.T) {
+	const model = "gemini-2.5-flash"
+	const limited = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"rate limited"}}`
+	const success = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}`
+	for _, native := range []bool{false, true} {
+		for _, loaded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("native=%t/loaded=%t", native, loaded), func(t *testing.T) {
+				path := "/v1/messages"
+				body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+				if native {
+					path = "/v1beta/models/gemini-2.5-flash:generateContent"
+					body = []byte(`{"contents":[{"parts":[{"text":"hello"}]}]}`)
+				}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{
+					newOpenAIRejectedFieldTestResponse(http.StatusTooManyRequests, limited),
+					newOpenAIRejectedFieldTestResponse(http.StatusOK, success),
+				}}
+				repo := &openAIPassthroughFailoverRepo{}
+				svc := &GeminiMessagesCompatService{httpUpstream: upstream, accountRepo: repo, cfg: promptTestConfig()}
+				svc.cfg.Gateway.MaxSameAccountRetriesGemini = 1
+				account := promptTestAccount(1, "gemini-org")
+				account.Platform = PlatformGemini
+				account.Credentials = map[string]any{"api_key": "test"}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+				defer (&promptRouter{}).begin(c, &APIKey{UserID: 7}, model, body, svc.cfg, nil, nil)()
+				ctx := c.Request.Context()
+				promptFrom(ctx).loaded = loaded
+
+				var err error
+				if native {
+					_, err = svc.ForwardNative(ctx, c, &account, model, "generateContent", false, body)
+				} else {
+					_, err = svc.Forward(ctx, c, &account, body)
+				}
+				require.Len(t, repo.rateLimitCalls, 1)
+				if loaded {
+					require.Len(t, upstream.bodies, 1)
+					var failover *UpstreamFailoverError
+					require.ErrorAs(t, err, &failover)
+					require.Equal(t, http.StatusTooManyRequests, failover.StatusCode)
+					require.False(t, failover.RetryableOnSameAccount)
+					require.False(t, c.Writer.Written())
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 2)
+				require.Equal(t, http.StatusOK, c.Writer.Status())
+			})
+		}
+	}
+}
+
 func TestPromptCacheOpenAIWebSocketTurnsReuseStableKey(t *testing.T) {
 	a := promptTestAccount(1, "a")
 	longPrefix := strings.Repeat("a", 3800)

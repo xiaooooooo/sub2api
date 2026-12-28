@@ -94,3 +94,85 @@ func TestAccountRepositorySetRateLimitedIfUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, updated, "cleared account with nil generation accepts a fresh write")
 }
+
+// 在兜底读完旧快照后写入确定的长冷却，固定复现两个请求的交错顺序。
+type sparkUpdateAfterRead struct {
+	*accountRepository
+	until   time.Time
+	readErr error
+	called  bool
+}
+
+func (r *sparkUpdateAfterRead) GetByID(ctx context.Context, id int64) (*service.Account, error) {
+	observed, err := r.accountRepository.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.accountRepository.SetModelRateLimit(ctx, id, "gpt-5.3-codex-spark", r.until, "quota"); err != nil {
+		return nil, err
+	}
+	r.called = true
+	if r.readErr != nil {
+		return nil, r.readErr
+	}
+	return observed, nil
+}
+
+func TestSparkFallbackInterleavedWithQuota(t *testing.T) {
+	const model = "gpt-5.3-codex-spark"
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"stale read", nil},
+		{"failed read", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tx := testEntTx(t)
+			repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+			account := mustCreateAccount(t, tx.Client(), &service.Account{
+				Name: "spark-cooldown", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			})
+			later := time.Now().UTC().Add(7 * 24 * time.Hour).Truncate(time.Second)
+			interleaved := &sparkUpdateAfterRead{accountRepository: repo, until: later, readErr: tc.err}
+			limits := service.NewRateLimitService(interleaved, nil, nil, nil, nil)
+			body := []byte(`{"error":{"type":"usage_limit_reached"}}`)
+			require.True(t, limits.HandleOpenAICodexSparkRateLimit(ctx, account, model, 429, nil, body))
+			require.True(t, interleaved.called)
+			got, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Nil(t, got.RateLimitResetAt)
+			state := got.Extra["model_rate_limits"].(map[string]any)[model].(map[string]any)
+			require.Equal(t, later.Format(time.RFC3339), state["rate_limit_reset_at"])
+			require.Equal(t, "quota", state["reason"])
+		})
+	}
+}
+
+func TestAccountRepositoryModelRateLimitIfUnchanged(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{Name: "model-cas", Platform: service.PlatformOpenAI})
+	const model = "gpt-5.3-codex-spark"
+	until := time.Now().UTC().Add(time.Minute).Truncate(time.Second)
+	// A concurrent cooldown for a different model must not suppress this write.
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "other", until, "unrelated"))
+	updated, err := repo.SetModelRateLimitIfUnchanged(ctx, account, model, until, "fallback")
+	require.NoError(t, err)
+	require.True(t, updated)
+	observed, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	updated, err = repo.SetModelRateLimitIfUnchanged(ctx, observed, model, until.Add(time.Minute), "extended")
+	require.NoError(t, err)
+	require.True(t, updated)
+	updated, err = repo.SetModelRateLimitIfUnchanged(ctx, observed, model, until, "stale")
+	require.NoError(t, err)
+	require.False(t, updated)
+	got, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	limits := got.Extra["model_rate_limits"].(map[string]any)
+	require.Equal(t, "extended", limits[model].(map[string]any)["reason"])
+	require.Equal(t, "unrelated", limits["other"].(map[string]any)["reason"])
+}

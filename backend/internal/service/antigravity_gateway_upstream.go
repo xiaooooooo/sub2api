@@ -271,12 +271,11 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				upstreamResponseModelObserverFromContext(c).ObserveAnthropic([]byte(strings.TrimSpace(data)))
-				if anthropicDataHasOutput(data) {
+				// 记录首 token 时间
+				if firstTokenMs == nil && !anthropicStreamDataIsPing(data) && anthropicDataHasOutput(data) {
 					recordGatewayFirstSSE(resp)
-					if firstTokenMs == nil {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
-					}
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
 				}
 			}
 

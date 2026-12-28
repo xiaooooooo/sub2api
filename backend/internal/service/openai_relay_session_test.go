@@ -269,6 +269,38 @@ func TestOpenAIRelayStreamRejectionTiming(t *testing.T) {
 	require.Empty(t, svc.cfg.GatewayPauses.Snapshot())
 }
 
+func TestOpenAIRelayCacheKeyRejectionIsScopedToAccount(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":false,"input":"first"}`)
+	c := newOpenAIRejectedFieldTestContext(body)
+	c.Set("api_key", &APIKey{ID: 42})
+	c.Request.Header.Set("session_id", "thread")
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}`),
+		newOpenAIRejectedFieldTestResponse(http.StatusServiceUnavailable, `{"error":{"message":"temporarily unavailable"}}`),
+		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1}}`),
+	}}
+	svc := newOpenAIRejectedFieldTestService(upstream)
+	svc.cfg.Gateway.OpenAIRelaySessionHosts = []string{"compat.example"}
+	svc.cfg.GatewayPauses = &config.GatewayPauses{}
+	first := newOpenAIRejectedFieldTestAccount()
+	_, err := svc.Forward(t.Context(), c, first, body)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.True(t, failover.ShouldRetryNextAccount())
+	require.Len(t, upstream.bodies, 2)
+	key := gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").String()
+	require.NotEmpty(t, key)
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "prompt_cache_key").Exists())
+
+	second := newOpenAIRejectedFieldTestAccount()
+	second.ID++
+	_, err = svc.Forward(t.Context(), c, second, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 3)
+	require.Equal(t, key, gjson.GetBytes(upstream.bodies[2], "prompt_cache_key").String())
+	require.Equal(t, "injected", c.GetString(openAIRelayCacheDecision))
+}
+
 func TestOpenAIOutputTimingThresholds(t *testing.T) {
 	for size, bucket := range map[int64]string{-1: "unknown", 999999: "lt_1mb", 1000000: "1_to_3_5mb", 3500000: "3_5_to_5_5mb", 5500000: "ge_5_5mb"} {
 		require.Equal(t, bucket, openAIRequestSizeBucket(size))
