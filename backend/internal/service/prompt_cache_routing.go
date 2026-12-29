@@ -271,6 +271,9 @@ func (p *promptRequest) outcomeLocal(id int64, hard bool) bool {
 }
 
 type PromptCacheMetrics struct {
+	// Nil preserves historical records that predate policy diagnostics.
+	PolicyApplied       *bool  `json:"policy_applied,omitempty"`
+	SkipReason          string `json:"skip_reason,omitempty"`
 	CacheDomain         string `json:"cache_domain"`
 	ResolvedModel       string `json:"resolved_model"`
 	StickyHit           bool   `json:"sticky_hit"`
@@ -287,12 +290,23 @@ type PromptCacheMetrics struct {
 // Freeze the provider's raw usage before asynchronous billing or synthetic
 // cache discounts can change the reported input/cache split.
 func FinishPromptAttempt(ctx context.Context, a *Account, result any, err error) {
-	p := promptFrom(ctx)
-	if p == nil || !promptAccount(a) {
+	if ctx == nil || !promptAccount(a) {
 		return
 	}
-	target := promptTarget(a, p.model)
-	m := p.takePromptMetrics()
+	var target promptBinding
+	var m PromptCacheMetrics
+	p := promptFrom(ctx)
+	if p != nil {
+		target = promptTarget(a, p.model)
+		m = p.takePromptMetrics()
+	} else {
+		skip, ok := ctx.Value(promptContextKey{}).(skippedPromptPolicy)
+		if !ok || err != nil {
+			return
+		}
+		target = promptTarget(a, skip.model)
+		m.SkipReason = skip.reason
+	}
 	if err != nil {
 		var upstream *UpstreamFailoverError
 		var timeout net.Error
@@ -353,7 +367,7 @@ func FinishPromptAttempt(ctx context.Context, a *Account, result any, err error)
 		return
 	}
 	target.Model = m.ResolvedModel
-	if p.loaded {
+	if p != nil && p.loaded {
 		m.StickyHit = p.binding.Domain != "" && p.matches(target)
 		m.OverflowUsed = p.primary.Domain != "" && !p.matches(target)
 		if p.matches(target) {
@@ -370,8 +384,16 @@ func FinishPromptAttempt(ctx context.Context, a *Account, result any, err error)
 			p.binding = p.exchange(ctx, target)
 		}
 	}
-	if p.cfg.Metrics {
+	if p == nil || p.cfg.Metrics {
+		applied := p != nil
+		m.PolicyApplied = &applied
 		*dest = &m
-		slog.InfoContext(ctx, "gateway.prompt_cache", "cache_domain", m.CacheDomain, "resolved_model", m.ResolvedModel, "sticky_hit", m.StickyHit, "overflow_used", m.OverflowUsed, "tools_sorted", m.ToolsSorted, "auto_cache_breakpoint", m.AutoCacheBreakpoint, "auto_prompt_cache_key", m.AutoPromptCacheKey, "input_tokens", m.InputTokens, "cache_read_tokens", m.CacheReadTokens, "cache_creation_tokens", m.CacheCreationTokens, "ttft_ms", m.TTFT)
+		slog.InfoContext(ctx, "gateway.prompt_cache",
+			"policy_applied", applied, "skip_reason", m.SkipReason,
+			"cache_domain", m.CacheDomain, "resolved_model", m.ResolvedModel,
+			"sticky_hit", m.StickyHit, "overflow_used", m.OverflowUsed, "tools_sorted", m.ToolsSorted,
+			"auto_cache_breakpoint", m.AutoCacheBreakpoint, "auto_prompt_cache_key", m.AutoPromptCacheKey,
+			"input_tokens", m.InputTokens, "cache_read_tokens", m.CacheReadTokens,
+			"cache_creation_tokens", m.CacheCreationTokens, "ttft_ms", m.TTFT)
 	}
 }

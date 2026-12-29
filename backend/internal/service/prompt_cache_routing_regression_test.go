@@ -17,6 +17,39 @@ func accountIDsByPromptTier(groups [][]Account) [][]int64 {
 	return ids
 }
 
+func TestPromptCacheProtectedRetryDoesNotRouteOrRebind(t *testing.T) {
+	router := &promptRouter{}
+	primary := promptTestAccount(1, "primary")
+	backup := promptTestAccount(2, "backup")
+	group := int64(24)
+	start := promptTestContext(router, "{}", 7, "session")
+	p := promptFrom(start)
+	home := p.exchange(start, promptTarget(&primary, p.model))
+
+	ctx := promptTestContext(router, `{"previous_response_id":"resp_1"}`, 7, "session")
+	require.Nil(t, promptRouting(ctx, &group))
+	require.False(t, promptCacheShouldFailover429(ctx, &primary, 429))
+	failed := &OpenAIForwardResult{}
+	retry := &UpstreamFailoverError{StatusCode: 429, RetryableOnSameAccount: true}
+	FinishPromptAttempt(ctx, &primary, failed, retry)
+	require.Nil(t, failed.PromptCache)
+	require.True(t, retry.RetryableOnSameAccount)
+
+	result := &OpenAIForwardResult{UpstreamModel: "actual-model"}
+	FinishPromptAttempt(ctx, &backup, result, nil)
+	require.NotNil(t, result.PromptCache)
+	require.Equal(t, "previous_response_id", result.PromptCache.SkipReason)
+	require.Equal(t, "backup", result.PromptCache.CacheDomain)
+	require.Equal(t, "actual-model", result.PromptCache.ResolvedModel)
+	require.False(t, result.PromptCache.StickyHit)
+	require.False(t, result.PromptCache.OverflowUsed)
+
+	next := promptTestContext(router, "{}", 7, "session")
+	active := promptFrom(next)
+	active.tiers(next, accountPriorityTiers([]Account{primary, backup}), active.model, nil)
+	require.Equal(t, home, active.binding)
+}
+
 func TestPromptCacheRouted429CooldownDoesNotRebindAndReturnsHome(t *testing.T) {
 	router := &promptRouter{}
 	accounts := []Account{promptTestAccount(1, "main"), promptTestAccount(2, "backup")}

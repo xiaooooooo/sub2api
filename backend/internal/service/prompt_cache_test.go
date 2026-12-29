@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -287,6 +288,135 @@ func TestPromptCacheOpenAI(t *testing.T) {
 	}
 }
 
+func TestPromptCachePolicyDiagnostics(t *testing.T) {
+	account := promptTestAccount(1, "primary")
+	for _, tc := range []struct{ body, reason string }{
+		{`{"previous_response_id":"resp_id","input":[{"encrypted_content":"opaque"}]}`, "previous_response_id"},
+		{`{"conversation":null}`, "conversation"},
+		{`{"cachedContent":"opaque"}`, "cachedContent"},
+		{`{"cached_content":"opaque"}`, "cached_content"},
+		{`{"input":[{"encrypted_content":"opaque"}]}`, "encrypted_content"},
+		{`{"parts":[{"thoughtSignature":"opaque"}]}`, "thoughtSignature"},
+		{`{"messages":[{"content":[{"signature":"opaque"}]}]}`, "signature"},
+		{`{"input":[{"type":"item_reference","id":"opaque"}]}`, "item_reference"},
+		{`{"prompt_cache_key":"client","input":"encrypted_content"}`, ""},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			ctx := promptTestContext(&promptRouter{}, tc.body, 7, "session")
+			applied := tc.reason == ""
+			require.Equal(t, applied, promptFrom(ctx) != nil)
+			result := &ForwardResult{}
+			result.Usage.CacheCreationInputTokens = 512
+			FinishPromptAttempt(ctx, &account, result, nil)
+			require.NotNil(t, result.PromptCache)
+			raw, err := json.Marshal(result.PromptCache)
+			require.NoError(t, err)
+			require.NotContains(t, string(raw), "opaque")
+			fields := gjson.ParseBytes(raw)
+			require.True(t, fields.Get("policy_applied").Exists())
+			require.Equal(t, applied, fields.Get("policy_applied").Bool())
+			require.Equal(t, !applied, fields.Get("skip_reason").Exists())
+			require.Equal(t, tc.reason, fields.Get("skip_reason").Str)
+			require.Equal(t, int64(512), fields.Get("cache_creation_tokens").Int())
+		})
+	}
+}
+
+func TestPromptCacheProtectedMetricsOverrides(t *testing.T) {
+	group := int64(24)
+	account := promptTestAccount(1, "primary")
+	for _, tc := range []struct {
+		name             string
+		enabled, metrics bool
+		channel, group   map[string]any
+		want             bool
+	}{
+		{"global disabled", false, true, map[string]any{"enabled": true}, nil, false},
+		{"global metrics off", true, false, nil, nil, false},
+		{"channel disabled", true, true, map[string]any{"enabled": false}, nil, false},
+		{"channel metrics off", true, true, map[string]any{"metrics": false}, nil, false},
+		{"group metrics off", true, true, nil, map[string]any{"metrics": false}, false},
+		{"group metrics on", true, false, nil, map[string]any{"metrics": true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := promptTestConfig()
+			cfg.PromptCache.Enabled = tc.enabled
+			cfg.PromptCache.Metrics = tc.metrics
+			if tc.channel == nil {
+				tc.channel = map[string]any{}
+			}
+			tc.channel["groups"] = map[string]any{"24": tc.group}
+			channels := &ChannelService{}
+			channels.cache.Store(&channelCache{channelByGroupID: map[int64]*Channel{
+				group: {FeaturesConfig: map[string]any{"prompt_cache": tc.channel}},
+			}})
+			c := newOpenAIRejectedFieldTestContext(nil)
+			router := &promptRouter{}
+			defer router.begin(c, &APIKey{GroupID: &group}, "gpt-5.1", []byte(`{"conversation":"id"}`), cfg, channels, nil)()
+			result := &OpenAIForwardResult{}
+			FinishPromptAttempt(c.Request.Context(), &account, result, nil)
+			require.Equal(t, tc.want, result.PromptCache != nil)
+		})
+	}
+}
+
+func TestPromptCacheProtectedResponsesStream(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"client","input":[{"type":"reasoning","encrypted_content":"opaque"}],"tools":[{"type":"function","name":"z"},{"type":"function","name":"a"}]}`)
+	const stream = `data: {"type":"response.output_text.delta","delta":"ok"}
+
+data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed","output":[],"usage":{"input_tokens":4096,"input_tokens_details":{"cached_tokens":3072},"output_tokens":1}}}
+
+data: [DONE]
+
+`
+	response := newOpenAIRejectedFieldTestResponse(http.StatusOK, stream)
+	response.Header.Set("Content-Type", "text/event-stream")
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{response}}
+	svc := newOpenAIRejectedFieldTestService(upstream)
+	svc.cfg.PromptCache = promptTestConfig().PromptCache
+	c := newOpenAIRejectedFieldTestContext(body)
+	api := &APIKey{ID: 42, UserID: 7}
+	c.Set("api_key", api)
+	defer svc.BeginPromptCache(c, api, "gpt-5.4", body)()
+	ctx := c.Request.Context()
+	account := newOpenAIRejectedFieldTestAccount()
+	result, err := svc.Forward(ctx, c, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 1)
+	wire := gjson.ParseBytes(upstream.bodies[0])
+	require.Equal(t, "client", wire.Get("prompt_cache_key").Str)
+	require.Equal(t, "opaque", wire.Get("input.0.encrypted_content").Str)
+	require.Equal(t, "z", wire.Get("tools.0.name").Str)
+	require.NotNil(t, result.FirstTokenMs)
+	usage := result.Usage
+	FinishPromptAttempt(ctx, account, result, err)
+	require.Equal(t, usage, result.Usage)
+	require.NotNil(t, result.PromptCache)
+	require.Equal(t, "encrypted_content", result.PromptCache.SkipReason)
+	require.Equal(t, 4096, result.PromptCache.InputTokens)
+	require.Equal(t, 3072, result.PromptCache.CacheReadTokens)
+	require.Equal(t, result.FirstTokenMs, result.PromptCache.TTFT)
+	require.False(t, result.PromptCache.ToolsSorted)
+	require.False(t, result.PromptCache.AutoPromptCacheKey)
+
+	// Billing accounts for uncached input separately from the provider snapshot.
+	logs := &openAIRecordUsageLogRepoStub{inserted: true}
+	billing := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	recorder := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, billing,
+		&openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	err = recorder.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: result, APIKey: api, User: &User{ID: api.UserID}, Account: account,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, billing.calls)
+	require.Equal(t, 1, logs.calls)
+	require.Equal(t, 1024, logs.lastLog.InputTokens)
+	require.Equal(t, 3072, logs.lastLog.CacheReadTokens)
+	require.NotNil(t, logs.lastLog.PromptCache)
+	require.Equal(t, 4096, logs.lastLog.PromptCache.InputTokens)
+	require.Equal(t, "encrypted_content", logs.lastLog.PromptCache.SkipReason)
+}
+
 func TestPromptCacheOpenAIAutoUsesGlobalSetting(t *testing.T) {
 	a := promptTestAccount(1, "a")
 	long := []byte(`{"instructions":"` + strings.Repeat("a", 3800) + `","input":"hello"}`)
@@ -519,6 +649,48 @@ func TestPromptCacheGemini429Failover(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPromptCacheProtectedWebSocketTurnMetrics(t *testing.T) {
+	// BeginPromptCache selects the connection policy from the first frame.
+	frames := []string{
+		`{"type":"response.create","model":"gpt-5.1","input":[{"type":"reasoning","encrypted_content":"opaque"}]}`,
+		`{"type":"response.create","model":"gpt-5.1","input":"next"}`,
+	}
+	upstream := &httpUpstreamRecorder{}
+	for i := range frames {
+		event := fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"resp_%d","model":"gpt-5.1","status":"completed","usage":{"input_tokens":%d,"output_tokens":1}}}
+
+`, i+1, 100+i)
+		resp := newOpenAIRejectedFieldTestResponse(http.StatusOK, event)
+		resp.Header.Set("Content-Type", "text/event-stream")
+		upstream.responses = append(upstream.responses, resp)
+	}
+	svc := &OpenAIGatewayService{cfg: promptTestConfig(), httpUpstream: upstream}
+	svc.cfg.Gateway.MaxLineSize = defaultMaxLineSize
+	account := promptTestAccount(1, "primary")
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	api := &APIKey{ID: 42, UserID: 7}
+	c.Set("api_key", api)
+	defer svc.BeginPromptCache(c, api, "gpt-5.1", []byte(frames[0]))()
+	ctx := withOpenAIWSPromptCacheState(c.Request.Context())
+	var metrics []*PromptCacheMetrics
+	for i, frame := range frames {
+		body := []byte(frame)
+		turnCtx := openAIWSPromptCacheTurnContext(ctx, body)
+		require.Nil(t, promptFrom(turnCtx))
+		result, err := svc.proxyOpenAIWSHTTPBridgeTurn(turnCtx, c, &account, "test-token", body, len(body),
+			"gpt-5.1", "", "", "", "", i+1, nil, func([]byte) error { return nil })
+		require.NoError(t, err)
+		FinishPromptAttempt(ctx, &account, result, err)
+		require.NotNil(t, result.PromptCache)
+		require.Equal(t, "encrypted_content", result.PromptCache.SkipReason)
+		metrics = append(metrics, result.PromptCache)
+	}
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, 100, metrics[0].InputTokens)
+	require.Equal(t, 101, metrics[1].InputTokens)
 }
 
 func TestPromptCacheOpenAIWebSocketTurnsReuseStableKey(t *testing.T) {

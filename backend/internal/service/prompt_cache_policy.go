@@ -15,6 +15,14 @@ import (
 )
 
 type promptContextKey struct{}
+
+// A protected request carries this instead of *promptRequest. Policy consumers
+// using promptFrom must still see nil, including during retries and WS turns.
+type skippedPromptPolicy struct {
+	model  string
+	reason string
+}
+
 type promptRequest struct {
 	mu                            sync.Mutex
 	cfg                           config.PromptCacheConfig
@@ -187,6 +195,26 @@ func (s *GatewayService) BeginPromptCache(c *gin.Context, api *APIKey, model str
 func (s *OpenAIGatewayService) BeginPromptCache(c *gin.Context, api *APIKey, model string, body []byte) func() {
 	return s.promptRouter.begin(c, api, model, body, s.cfg, s.channelService, s.cache)
 }
+
+// References and opaque reasoning state belong to one upstream account.
+// Report only the first matching field name, never its value.
+func promptPolicySkipReason(root gjson.Result, body []byte) string {
+	for _, field := range []string{"previous_response_id", "conversation", "cachedContent", "cached_content"} {
+		if root.Get(field).Exists() {
+			return field
+		}
+	}
+	for _, field := range []string{"encrypted_content", "thoughtSignature", "signature"} {
+		if promptFieldPresent(body, field) {
+			return field
+		}
+	}
+	if root.Get(`input.#(type=="item_reference")`).Exists() {
+		return "item_reference"
+	}
+	return ""
+}
+
 func (router *promptRouter) begin(c *gin.Context, api *APIKey, model string, body []byte, cfg *config.Config, channels *ChannelService, cache GatewayCache) func() {
 	noop := func() {}
 	if cfg == nil || api == nil || c == nil || c.Request == nil {
@@ -194,11 +222,6 @@ func (router *promptRouter) begin(c *gin.Context, api *APIKey, model string, bod
 	}
 	globalConfig := cfg.Tuning().PromptCache
 	if !globalConfig.Enabled {
-		return noop
-	}
-	root := parseRawJSONView(body)
-	// References and opaque reasoning state are owned by one upstream account.
-	if root.Get("previous_response_id").Exists() || root.Get("conversation").Exists() || root.Get("cachedContent").Exists() || root.Get("cached_content").Exists() || promptFieldPresent(body, "encrypted_content") || promptFieldPresent(body, "thoughtSignature") || promptFieldPresent(body, "signature") || root.Get("input.#(type==\"item_reference\")").Exists() {
 		return noop
 	}
 	// The one-hour preference also requires an explicit channel or group capability.
@@ -222,6 +245,14 @@ func (router *promptRouter) begin(c *gin.Context, api *APIKey, model string, bod
 		}
 	}
 	if !p.cfg.Enabled {
+		return noop
+	}
+	root := parseRawJSONView(body)
+	if reason := promptPolicySkipReason(root, body); reason != "" {
+		if p.cfg.Metrics {
+			skip := skippedPromptPolicy{model: model, reason: reason}
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), promptContextKey{}, skip))
+		}
 		return noop
 	}
 	p.markers = promptFieldPresent(body, "cache_control")
