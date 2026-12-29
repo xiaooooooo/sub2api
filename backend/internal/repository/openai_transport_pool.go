@@ -26,6 +26,7 @@ type openAITransportPool struct {
 	shards []openAITransportShard
 	next   int
 	build  func(int) (*http.Transport, error)
+	upload *openAIUploadPolicy
 }
 
 type openAITransportShard struct {
@@ -91,10 +92,17 @@ func (p *openAITransportPool) pick(now time.Time) (int, *http.Transport) {
 }
 
 func (p *openAITransportPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	return p.roundTrip(req, nil)
+}
+
+func (p *openAITransportPool) roundTrip(req *http.Request, record func(string, time.Duration, time.Time)) (*http.Response, error) {
 	index, tr := p.pick(time.Now())
 	if strings.EqualFold(req.URL.Scheme+"://"+req.URL.Host, p.origin) {
 		req = service.TraceOpenAIShard(req, index+1, func(id string, elapsed time.Duration, at time.Time) {
 			p.observe(index, tr, id, elapsed, at)
+			if record != nil {
+				record(id, elapsed, at)
+			}
 		})
 	}
 	return tr.RoundTrip(req)
@@ -154,6 +162,9 @@ func (p *openAITransportPool) updateShard(index int, tr *http.Transport, id stri
 }
 
 func (p *openAITransportPool) CloseIdleConnections() {
+	if p.upload != nil {
+		p.upload.http1.CloseIdleConnections()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.shards {

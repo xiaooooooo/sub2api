@@ -35,8 +35,10 @@ func stubMemoryLimit(t *testing.T, limit uint64) {
 func TestLoadOpenAITransportHosts(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_TRANSPORT_HOSTS", "Relay.example.com=http2/2, legacy.example.com=http1, 127.0.0.1=http2/4, ::1=http2")
+	t.Setenv("GATEWAY_OPENAI_HTTP2_DISABLE_SLOW_UPLOAD_FALLBACK", "true")
 	cfg, err := Load()
 	require.NoError(t, err)
+	require.True(t, cfg.Gateway.OpenAIHTTP2.DisableSlowUploadFallback)
 	policies, err := cfg.Gateway.OpenAITransportPolicies()
 	require.NoError(t, err)
 	require.Equal(t, map[string]OpenAITransportPolicy{

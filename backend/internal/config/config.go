@@ -1340,6 +1340,8 @@ type GatewayOpenAIHTTP2Config struct {
 	Enabled bool `mapstructure:"enabled"`
 	// AllowProxyFallbackToHTTP1: HTTP/HTTPS 代理出现明确 H2 兼容错误时，临时回退 HTTP/1.1
 	AllowProxyFallbackToHTTP1 bool `mapstructure:"allow_proxy_fallback_to_http1"`
+	// DisableSlowUploadFallback disables the large Responses upload trial independently of protocol-error fallback.
+	DisableSlowUploadFallback bool `mapstructure:"disable_slow_upload_fallback"`
 	// FallbackErrorThreshold: 回退窗口内累计多少次兼容错误后触发回退
 	FallbackErrorThreshold int `mapstructure:"fallback_error_threshold"`
 	// FallbackWindowSeconds: 统计兼容错误的时间窗口（秒）
@@ -2712,6 +2714,7 @@ func setDefaults() {
 	// OpenAI HTTP upstream protocol strategy
 	viper.SetDefault("gateway.openai_http2.enabled", true)
 	viper.SetDefault("gateway.openai_http2.allow_proxy_fallback_to_http1", true)
+	viper.SetDefault("gateway.openai_http2.disable_slow_upload_fallback", false)
 	viper.SetDefault("gateway.openai_http2.fallback_error_threshold", 2)
 	viper.SetDefault("gateway.openai_http2.fallback_window_seconds", 60)
 	viper.SetDefault("gateway.openai_http2.fallback_ttl_seconds", 600)

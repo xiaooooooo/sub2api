@@ -440,6 +440,10 @@ func TestOpenAIOutputTimingShardTrace(t *testing.T) {
 		require.Contains(t, fields, "connection_observed_ms")
 		require.Equal(t, "HTTP/2.0", fields["upstream_protocol"])
 		require.Equal(t, int32(2), fields["upstream_shard"])
+		require.Equal(t, int64(len("request")), fields["wire_bytes"])
+		compressed := req.Clone(req.Context())
+		compressed.ContentLength = 3
+		require.Equal(t, int64(len("request")), OpenAIOriginalRequestBytes(compressed))
 	}
 }
 

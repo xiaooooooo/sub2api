@@ -231,17 +231,31 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 
 	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	mode := entry.protocolMode
+	var upload *openAIUploadAttempt
+	if pool, ok := client.Transport.(*openAITransportPool); ok && pool.upload != nil && eligibleOpenAIUpload(req) && s.directH2FallbackEnabled() {
+		upload = &openAIUploadAttempt{pool: pool, useHTTP1: pool.upload.acquire(time.Now())}
+		if upload.useHTTP1 {
+			mode = upstreamProtocolModeOpenAIH1Fallback
+		}
+		clone := *client
+		clone.Transport = upload
+		client = &clone
+	}
 	if profile != service.HTTPUpstreamProfileOpenAIProbe {
 		client = s.httpClientWithGzip(client, accountID)
 	}
 	fallbackKey := entry.proxyKey
-	if profile == service.HTTPUpstreamProfileOpenAI && entry.protocolMode == upstreamProtocolModeOpenAIH2 {
+	if profile == service.HTTPUpstreamProfileOpenAI && mode == upstreamProtocolModeOpenAIH2 {
 		fallbackKey = openAIHTTP2FallbackKey(entry.proxyKey, req.URL)
 	}
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+	if upload != nil {
+		upload.complete(resp, err, accountID)
+	}
 	if err != nil {
-		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, fallbackKey, err)
-		if profile == service.HTTPUpstreamProfileOpenAI && entry.protocolMode == upstreamProtocolModeOpenAIH2 && isOpenAIHTTP2CompatibilityError(err) && s.cfg != nil {
+		s.recordOpenAIHTTP2Failure(profile, mode, fallbackKey, err)
+		if profile == service.HTTPUpstreamProfileOpenAI && mode == upstreamProtocolModeOpenAIH2 && isOpenAIHTTP2CompatibilityError(err) && s.cfg != nil {
 			target := config.PauseTarget{Feature: "http2", AccountID: accountID, Host: strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)}
 			s.cfg.GatewayPauses.Observe(target, "rejected")
 			if strings.HasPrefix(fallbackKey, "direct:") && s.getOrCreateOpenAIHTTP2FallbackState(fallbackKey).isFallbackActive(time.Now()) {
@@ -256,7 +270,7 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	if resp.ProtoMajor == 2 && strings.HasPrefix(fallbackKey, "direct:") {
 		resp.Body = &directHTTP2Body{ReadCloser: resp.Body, upstream: s, key: fallbackKey, accountID: accountID, host: req.URL.Scheme + "://" + req.URL.Host}
 	} else {
-		s.recordOpenAIHTTP2Success(profile, entry.protocolMode, fallbackKey)
+		s.recordOpenAIHTTP2Success(profile, mode, fallbackKey)
 		if profile == service.HTTPUpstreamProfileOpenAI && s.cfg != nil {
 			status := "http1"
 			if resp.ProtoMajor == 2 {
@@ -853,7 +867,13 @@ func (s *httpUpstreamService) getClientEntryForURL(proxyURL string, accountID in
 	if origin == "" {
 		transport, err = buildUpstreamTransport(settings, parsedProxy, protocolMode)
 	} else {
-		transport, err = newOpenAITransportPool(settings, parsedProxy, protocolMode, policy.Shards, origin)
+		var pool *openAITransportPool
+		pool, err = newOpenAITransportPool(settings, parsedProxy, protocolMode, policy.Shards, origin)
+		if err == nil && protocolMode == upstreamProtocolModeOpenAIH2 && parsedProxy == nil && accountID > 0 &&
+			isolation != config.ConnectionPoolIsolationProxy && s.cfg != nil && !s.cfg.Gateway.OpenAIHTTP2.DisableSlowUploadFallback {
+			pool.upload, err = newOpenAIUploadPolicy(settings)
+		}
+		transport = pool
 	}
 	if err != nil {
 		return nil, fmt.Errorf("build transport: %w", err)

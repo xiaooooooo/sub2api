@@ -40,6 +40,7 @@ type openAIOutputTiming struct {
 	firstDispatch, dispatch, headersAt    time.Time
 	conn                                  atomic.Pointer[openAIConnSample]
 	requestBytes                          int64
+	wireBytes                             atomic.Int64
 	status                                int
 	protocol, model                       string
 	usage                                 *OpenAIUsage
@@ -149,6 +150,15 @@ type openAIConnSample struct {
 
 type openAITraceKey struct{}
 
+// OpenAIOriginalRequestBytes preserves the pre-compression size for traced
+// streams, including Codex requests compressed before entering the transport.
+func OpenAIOriginalRequestBytes(req *http.Request) int64 {
+	if t, _ := req.Context().Value(openAITraceKey{}).(*openAIOutputTiming); t != nil {
+		return t.requestBytes
+	}
+	return req.ContentLength
+}
+
 var connectionSeed = maphash.MakeSeed()
 var connectionFirstSeen = gocache.New(time.Hour, 5*time.Minute)
 
@@ -194,6 +204,7 @@ func TraceOpenAIShard(req *http.Request, shard int, observe func(string, time.Du
 	ctx := req.Context()
 	if t, _ := ctx.Value(openAITraceKey{}).(*openAIOutputTiming); t != nil {
 		t.shard.Store(int32(shard))
+		t.wireBytes.Store(req.ContentLength)
 	}
 	var current atomic.Pointer[openAIConnSample]
 	trace := &httptrace.ClientTrace{
@@ -395,6 +406,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
 		zap.Int32("retry_count", retryCount),
 		zap.Int64("retry_elapsed_ms", retryElapsedMs),
+	}
+	if size := t.wireBytes.Load(); size > 0 {
+		fields = append(fields, zap.Int64("wire_bytes", size))
 	}
 	if len(t.model) > 0 && len(t.model) <= 128 {
 		fields = append(fields, zap.String("upstream_model", t.model))
