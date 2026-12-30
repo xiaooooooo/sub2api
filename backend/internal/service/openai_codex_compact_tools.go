@@ -32,6 +32,7 @@ func (v codexToolSnapshot) cloneSessionValue() sessionMemoryValue {
 // retry can always rebuild the client's original no-tools request.
 type codexCompactTurn struct {
 	cache    *sessionMemoryCache
+	original []byte
 	scope    string
 	pending  *codexToolSnapshot
 	decision string
@@ -103,12 +104,21 @@ func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, rela
 		return body
 	}
 	prior, ok := value.(codexToolSnapshot)
-	if !ok || prior.prefixBytes <= 0 || len(input.Raw) <= prior.prefixBytes ||
-		cacheDigest(input.Raw[:prior.prefixBytes]) != prior.prefixHash ||
-		!strings.HasPrefix(strings.TrimSpace(input.Raw[prior.prefixBytes:]), ",") {
+	if !ok || prior.prefixBytes <= 0 {
 		return body
 	}
-	disabled, err := sjson.SetBytes(body, "tool_choice", "none")
+	wire := body
+	if !prior.matches(input.Raw) {
+		t.decision = "miss_prefix"
+		if !hasOpenAIResponsesNamespaceToolDeclaration([]byte(`{"tools":` + prior.tools + `}`)) {
+			return body
+		}
+		wire = restoreCheckpointNamespaces(t.original, body, input, prior.prefixBytes)
+		if wire == nil || !prior.matches(parseRawJSONView(wire).Get("input").Raw) {
+			return body
+		}
+	}
+	disabled, err := sjson.SetBytes(wire, "tool_choice", "none")
 	if err != nil {
 		return body
 	}
@@ -117,6 +127,48 @@ func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, rela
 		return body
 	}
 	t.decision = "restored"
+	return updated
+}
+
+func (v codexToolSnapshot) matches(input string) bool {
+	return len(input) > v.prefixBytes && cacheDigest(input[:v.prefixBytes]) == v.prefixHash &&
+		strings.HasPrefix(strings.TrimSpace(input[v.prefixBytes:]), ",")
+}
+
+// With empty tools, API-key normalization removes tool-call namespaces. Undo
+// only that edit in the prior history. The caller checks the entire resulting
+// prefix before sending it. Keep the normalized suffix and fallback untouched.
+func restoreCheckpointNamespaces(original, body []byte, input gjson.Result, prefixBytes int) []byte {
+	calls := make(map[string]string)
+	parseRawJSONView(original).Get("input").ForEach(func(_, item gjson.Result) bool {
+		if isOpenAIResponsesToolCallItemType(item.Get("type").Str) && item.Get("namespace").Str != "" {
+			if stripped, err := sjson.Delete(item.Raw, "namespace"); err == nil {
+				calls[stripped] = item.Raw
+			}
+		}
+		return true
+	})
+	if len(calls) == 0 {
+		return nil
+	}
+	var edits []jsonSpanEdit
+	added := 0
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Index-input.Index+added >= prefixBytes {
+			return false
+		}
+		if raw, found := calls[item.Raw]; found {
+			if edit, ok := newJSONSpanEdit(item, raw); ok {
+				edits = append(edits, edit)
+				added += len(raw) - len(item.Raw)
+			}
+		}
+		return true
+	})
+	updated, ok := applyJSONSpanEdits(body, edits)
+	if !ok || len(edits) == 0 {
+		return nil
+	}
 	return updated
 }
 
@@ -142,6 +194,9 @@ func (t *codexCompactTurn) rejected(status int, body []byte) bool {
 		return false
 	}
 	param := gjson.GetBytes(body, "error.param").Str
+	if param == "" {
+		param = openAIResponsesRejectedParamFromMessage(extractUpstreamErrorMessage(body))
+	}
 	return param == "tools" || param == "tool_choice" || strings.HasPrefix(param, "tools[") ||
-		extractUpstreamErrorCode(body) == "context_length_exceeded"
+		openAIResponsesRejectedNamespaceParamPattern.MatchString(param) || extractUpstreamErrorCode(body) == "context_length_exceeded"
 }

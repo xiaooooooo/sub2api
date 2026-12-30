@@ -1229,7 +1229,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	var compactTurn *codexCompactTurn
 	if reqStream && !filteredRetry && !responsesLite && !compactPath && openai.GPT63ModelID(upstreamModel) != "" &&
 		GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP && c.GetBool(openAIInboundCacheKey) {
-		compactTurn = &codexCompactTurn{cache: &s.codexCompactTools}
+		compactTurn = &codexCompactTurn{cache: &s.codexCompactTools, original: canonicalImageIntentBody}
 	}
 	defer s.beginHTTPContinuation(c, account, reqStream && !filteredRetry)()
 	var timing *openAIOutputTiming
