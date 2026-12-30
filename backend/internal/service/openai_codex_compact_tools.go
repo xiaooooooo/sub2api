@@ -102,8 +102,9 @@ func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, rela
 	if !ok {
 		return body
 	}
-	prior := value.(codexToolSnapshot)
-	if len(input.Raw) <= prior.prefixBytes || cacheDigest(input.Raw[:prior.prefixBytes]) != prior.prefixHash ||
+	prior, ok := value.(codexToolSnapshot)
+	if !ok || prior.prefixBytes <= 0 || len(input.Raw) <= prior.prefixBytes ||
+		cacheDigest(input.Raw[:prior.prefixBytes]) != prior.prefixHash ||
 		!strings.HasPrefix(strings.TrimSpace(input.Raw[prior.prefixBytes:]), ",") {
 		return body
 	}

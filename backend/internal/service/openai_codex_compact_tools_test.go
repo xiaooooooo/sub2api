@@ -85,6 +85,8 @@ func TestCodexCheckpointGuards(t *testing.T) {
 	snapshot := *turn.pending
 	scope := turn.scope
 	require.Equal(t, checkpoint, prepare(checkpoint), "unfinished upstream call")
+	cache.Store(scope, openAICompatSessionResponseBinding{ExpiresAt: snapshot.expires})
+	require.Equal(t, checkpoint, prepare(checkpoint), "unexpected cache entry type")
 	cache.Store(scope, snapshot)
 	for path, value := range map[string]any{
 		"input.1.role": "assistant", "input.1.content.0.text": "ordinary question", "input.0.content.0.text": strings.Repeat("other", 4100),
