@@ -49,6 +49,7 @@ type openAIOutputTiming struct {
 	firstTokenMs                          *int
 	events                                openAIStreamEvents
 	cacheProbeActive, cacheKeyRejected    bool
+	compactTools                          string
 }
 
 // These timestamps describe observed SSE events, not model compute time.
@@ -406,6 +407,9 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 		zap.Int64("prior_attempts_ms", t.dispatch.Sub(t.firstDispatch).Milliseconds()),
 		zap.Int32("retry_count", retryCount),
 		zap.Int64("retry_elapsed_ms", retryElapsedMs),
+	}
+	if t.compactTools != "" {
+		fields = append(fields, zap.String("codex_compact_tools", t.compactTools))
 	}
 	if size := t.wireBytes.Load(); size > 0 {
 		fields = append(fields, zap.Int64("wire_bytes", size))

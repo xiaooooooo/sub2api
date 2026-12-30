@@ -1226,6 +1226,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	agentTaskRecoveryTried := filteredRetry
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	skipRelayCacheKey := false
+	var compactTurn *codexCompactTurn
+	if reqStream && !filteredRetry && !responsesLite && !compactPath && openai.GPT63ModelID(upstreamModel) != "" &&
+		GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP && c.GetBool(openAIInboundCacheKey) {
+		compactTurn = &codexCompactTurn{cache: &s.codexCompactTools}
+	}
 	defer s.beginHTTPContinuation(c, account, reqStream && !filteredRetry)()
 	var timing *openAIOutputTiming
 	if reqStream {
@@ -1241,7 +1246,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildOpenAIResponsesRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, cacheProbe, skipRelayCacheKey)
+		upstreamReq, err := s.buildOpenAIResponsesRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, cacheProbe, skipRelayCacheKey, compactTurn)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1287,6 +1292,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamReq, timing = traceOpenAIOutput(upstreamReq, timing)
 			timing.model = upstreamModel
 			timing.cacheProbeActive = cacheProbe != nil
+			if compactTurn != nil {
+				timing.compactTools = compactTurn.decision
+			}
 		}
 		resp, err := s.doOpenAIResponsesUpstream(c, reqStream, upstreamReq, proxyURL, account)
 		headersAt := time.Now()
@@ -1340,6 +1348,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			respBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			if compactTurn.rejected(resp.StatusCode, respBody) && rejectedFieldRetryState.budget.take() {
+				compactTurn.decision = "fallback"
+				continue
+			}
 			cacheKeyRejected := !skipRelayCacheKey && rejectedRelayCacheKey(resp.StatusCode, respBody)
 			if cacheKeyRejected && timing != nil {
 				timing.cacheKeyRejected = true
@@ -1610,6 +1622,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 		currentContinuation(c).finish(responseID)
+		if compactTurn != nil && compactTurn.pending != nil && usage != nil && usage.InputTokens > 0 {
+			compactTurn.cache.Store(compactTurn.scope, *compactTurn.pending)
+		}
 		if cacheProbe != nil && openAICacheHistory.record(cacheProbe, usage) {
 			cacheProbe.logDrop(ctx)
 		}
@@ -1707,10 +1722,10 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
-	return s.buildOpenAIResponsesRequest(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil, false)
+	return s.buildOpenAIResponsesRequest(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil, false, nil)
 }
 
-func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, cacheProbe *cacheDiagnostic, skipRelayCacheKey bool) (*http.Request, error) {
+func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, cacheProbe *cacheDiagnostic, skipRelayCacheKey bool, compactTurn *codexCompactTurn) (*http.Request, error) {
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {
@@ -1767,6 +1782,9 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesRequest(ctx context.Context, 
 
 	body, relayID := s.relaySession(ctx, c, account, targetURL, body, skipRelayCacheKey)
 	body = s.continuationBody(c, account, targetURL, body)
+	if compactTurn != nil {
+		body = compactTurn.prepare(c, account.ID, targetURL, relayID, body)
+	}
 	if cacheProbe != nil {
 		cacheProbe.current.outbound, cacheProbe.outChanged = fingerprintCacheRequest(body, cacheProbe.prior.outbound)
 	}

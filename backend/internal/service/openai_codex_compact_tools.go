@@ -1,0 +1,146 @@
+package service
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+// Codex local compaction is an ordinary streaming /responses call. The CLI
+// appends this user message to the history and sends an empty tool list.
+const codexCheckpointPrompt = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task."
+
+type codexToolSnapshot struct {
+	tools       string
+	prefixBytes int
+	prefixHash  uint64
+	expires     time.Time
+}
+
+func (v codexToolSnapshot) sessionExpiresAt() time.Time { return v.expires }
+func (v codexToolSnapshot) sessionCost() int            { return len(v.tools) }
+func (v codexToolSnapshot) cloneSessionValue() sessionMemoryValue {
+	v.tools = strings.Clone(v.tools)
+	return v
+}
+
+// One account attempt. Only the wire copy is edited, so a compatibility
+// retry can always rebuild the client's original no-tools request.
+type codexCompactTurn struct {
+	cache    *sessionMemoryCache
+	scope    string
+	pending  *codexToolSnapshot
+	decision string
+}
+
+func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, relayID string, body []byte) []byte {
+	t.pending = nil
+	if t.decision == "fallback" {
+		return body
+	}
+	t.decision = ""
+	if relayID == "" || accountID <= 0 || c.GetString(openAIRelayCacheDecision) != "existing" || !strings.HasPrefix(target, "https://") {
+		return body
+	}
+	api := getAPIKeyFromContext(c)
+	if api == nil || api.ID <= 0 {
+		return body
+	}
+	var input, tools, choice, key, instructions, model gjson.Result
+	valid := parseRawJSONView(body).IsObject()
+	parseRawJSONView(body).ForEach(func(k, v gjson.Result) bool {
+		var field *gjson.Result
+		switch k.Str {
+		case "input":
+			field = &input
+		case "tools":
+			field = &tools
+		case "tool_choice":
+			field = &choice
+		case "prompt_cache_key":
+			field = &key
+		case "instructions":
+			field = &instructions
+		case "model":
+			field = &model
+		case "previous_response_id", "functions", "context_management":
+			valid = false
+			return false
+		default:
+			return true
+		}
+		if field.Exists() {
+			valid = false
+			return false
+		}
+		*field = v
+		return true
+	})
+	if !valid || key.Str == "" || model.Str == "" || !input.IsArray() || len(input.Raw) < 16<<10 ||
+		(choice.Exists() && choice.Str != "auto" && choice.Str != "none") || (tools.Exists() && !tools.IsArray()) {
+		return body
+	}
+	t.scope = continuationDigest(api.ID, api.UserID, derefGroupID(api.GroupID), accountID, target, relayID, key.Str, model.Str, cacheDigest(instructions.Raw))
+	if tools.Get("0").Exists() {
+		// Bound the extra input even if the upstream evicted the prefix.
+		if len(tools.Raw) > 256<<10 || len(tools.Raw) > len(input.Raw)/2 {
+			return body
+		}
+		prefix := strings.TrimSpace(strings.TrimSuffix(input.Raw, "]"))
+		t.pending = &codexToolSnapshot{tools: tools.Raw, prefixBytes: len(prefix), prefixHash: cacheDigest(prefix), expires: time.Now().Add(5 * time.Minute)}
+		return body
+	}
+	if !isCodexCheckpoint(input) {
+		return body
+	}
+	t.decision = "miss"
+	value, ok := t.cache.Load(t.scope)
+	if !ok {
+		return body
+	}
+	prior := value.(codexToolSnapshot)
+	if len(input.Raw) <= prior.prefixBytes || cacheDigest(input.Raw[:prior.prefixBytes]) != prior.prefixHash ||
+		!strings.HasPrefix(strings.TrimSpace(input.Raw[prior.prefixBytes:]), ",") {
+		return body
+	}
+	disabled, err := sjson.SetBytes(body, "tool_choice", "none")
+	if err != nil {
+		return body
+	}
+	updated, err := sjson.SetRawBytes(disabled, "tools", []byte(prior.tools))
+	if err != nil {
+		return body
+	}
+	t.decision = "restored"
+	return updated
+}
+
+func isCodexCheckpoint(input gjson.Result) bool {
+	if !strings.Contains(input.Raw, codexCheckpointPrompt) {
+		return false
+	}
+	var last gjson.Result
+	input.ForEach(func(_, item gjson.Result) bool { last = item; return true })
+	content := last.Get("content")
+	return last.Get("role").Str == "user" && content.IsArray() && content.Get("#").Int() == 1 &&
+		content.Get("0.type").Str == "input_text" && strings.HasPrefix(content.Get("0.text").Str, codexCheckpointPrompt)
+}
+
+func (t *codexCompactTurn) rejected(status int, body []byte) bool {
+	if t == nil || t.decision != "restored" {
+		return false
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	param := gjson.GetBytes(body, "error.param").Str
+	return param == "tools" || param == "tool_choice" || strings.HasPrefix(param, "tools[") ||
+		extractUpstreamErrorCode(body) == "context_length_exceeded"
+}

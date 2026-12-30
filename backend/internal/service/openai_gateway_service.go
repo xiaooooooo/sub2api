@@ -548,6 +548,7 @@ type OpenAIGatewayService struct {
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sessionMemoryCache
 	httpContinuations                   sessionMemoryCache
+	codexCompactTools                   sessionMemoryCache
 	continuationStats                   httpContinuationStats
 	openaiCompatAnthropicDigestSessions sessionMemoryCache
 	// openaiCodexTurnStateOrigins: 下游会话 seed → openAICodexTurnStateOrigin，
@@ -775,6 +776,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	}
 	s.openaiCompatSessionResponses.Close()
 	s.httpContinuations.Close()
+	s.codexCompactTools.Close()
 	s.openaiCompatAnthropicDigestSessions.Close()
 	if s.openaiWSPool != nil {
 		s.openaiWSPool.Close()
