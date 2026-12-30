@@ -1294,6 +1294,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			timing.cacheProbeActive = cacheProbe != nil
 			if compactTurn != nil {
 				timing.compactTools = compactTurn.decision
+				timing.compactDifference = compactTurn.difference
 			}
 		}
 		resp, err := s.doOpenAIResponsesUpstream(c, reqStream, upstreamReq, proxyURL, account)

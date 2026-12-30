@@ -50,6 +50,7 @@ type openAIOutputTiming struct {
 	events                                openAIStreamEvents
 	cacheProbeActive, cacheKeyRejected    bool
 	compactTools                          string
+	compactDifference                     *checkpointDifference
 }
 
 // These timestamps describe observed SSE events, not model compute time.
@@ -410,6 +411,10 @@ func (t *openAIOutputTiming) log(ctx context.Context, c *gin.Context, accountID 
 	}
 	if t.compactTools != "" {
 		fields = append(fields, zap.String("codex_compact_tools", t.compactTools))
+	}
+	if diff := t.compactDifference; diff != nil {
+		fields = append(fields, zap.Int("codex_compact_diff_index", diff.index),
+			zap.String("codex_compact_diff_type", diff.kind), zap.String("codex_compact_diff_field", diff.field))
 	}
 	if size := t.wireBytes.Load(); size > 0 {
 		fields = append(fields, zap.Int64("wire_bytes", size))

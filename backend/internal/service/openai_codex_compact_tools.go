@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -18,11 +19,22 @@ type codexToolSnapshot struct {
 	tools       string
 	prefixBytes int
 	prefixHash  uint64
+	history     []checkpointItem
 	expires     time.Time
 }
 
 func (v codexToolSnapshot) sessionExpiresAt() time.Time { return v.expires }
-func (v codexToolSnapshot) sessionCost() int            { return len(v.tools) }
+
+func (v codexToolSnapshot) sessionCost() int {
+	// Include backing arrays in the existing session budget. The fingerprints
+	// are immutable and contain no references into the request.
+	cost := len(v.tools) + cap(v.history)*int(unsafe.Sizeof(checkpointItem{}))
+	for _, item := range v.history {
+		cost += cap(item.fields) * int(unsafe.Sizeof(checkpointField{}))
+	}
+	return cost
+}
+
 func (v codexToolSnapshot) cloneSessionValue() sessionMemoryValue {
 	v.tools = strings.Clone(v.tools)
 	return v
@@ -31,15 +43,17 @@ func (v codexToolSnapshot) cloneSessionValue() sessionMemoryValue {
 // One account attempt. Only the wire copy is edited, so a compatibility
 // retry can always rebuild the client's original no-tools request.
 type codexCompactTurn struct {
-	cache    *sessionMemoryCache
-	original []byte
-	scope    string
-	pending  *codexToolSnapshot
-	decision string
+	cache      *sessionMemoryCache
+	original   []byte
+	scope      string
+	pending    *codexToolSnapshot
+	decision   string
+	difference *checkpointDifference
 }
 
 func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, relayID string, body []byte) []byte {
 	t.pending = nil
+	t.difference = nil
 	if t.decision == "fallback" {
 		return body
 	}
@@ -92,7 +106,12 @@ func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, rela
 			return body
 		}
 		prefix := strings.TrimSpace(strings.TrimSuffix(input.Raw, "]"))
-		t.pending = &codexToolSnapshot{tools: tools.Raw, prefixBytes: len(prefix), prefixHash: cacheDigest(prefix), expires: time.Now().Add(5 * time.Minute)}
+		previous, _ := t.cache.Load(t.scope)
+		prior, _ := previous.(codexToolSnapshot)
+		t.pending = &codexToolSnapshot{
+			tools: tools.Raw, prefixBytes: len(prefix), prefixHash: cacheDigest(prefix),
+			history: checkpointHistory(input, prior.history), expires: time.Now().Add(5 * time.Minute),
+		}
 		return body
 	}
 	if !isCodexCheckpoint(input) {
@@ -108,13 +127,16 @@ func (t *codexCompactTurn) prepare(c *gin.Context, accountID int64, target, rela
 		return body
 	}
 	wire := body
-	if !prior.matches(input.Raw) {
-		t.decision = "miss_prefix"
-		if !hasOpenAIResponsesNamespaceToolDeclaration([]byte(`{"tools":` + prior.tools + `}`)) {
-			return body
-		}
-		wire = restoreCheckpointNamespaces(t.original, body, input, prior.prefixBytes)
-		if wire == nil || !prior.matches(parseRawJSONView(wire).Get("input").Raw) {
+	matched := prior.matches(input.Raw)
+	if !matched && hasOpenAIResponsesNamespaceToolDeclaration([]byte(`{"tools":`+prior.tools+`}`)) {
+		wire = restoreCheckpointNamespaces(t.original, body, input, prior)
+		input = parseRawJSONView(wire).Get("input")
+		matched = prior.matches(input.Raw)
+	}
+	if !matched {
+		t.difference = prior.compareHistory(input)
+		if t.difference != nil {
+			t.decision = "miss_prefix"
 			return body
 		}
 	}
@@ -138,26 +160,46 @@ func (v codexToolSnapshot) matches(input string) bool {
 // With empty tools, API-key normalization removes tool-call namespaces. Undo
 // only that edit in the prior history. The caller checks the entire resulting
 // prefix before sending it. Keep the normalized suffix and fallback untouched.
-func restoreCheckpointNamespaces(original, body []byte, input gjson.Result, prefixBytes int) []byte {
+func restoreCheckpointNamespaces(original, body []byte, input gjson.Result, prior codexToolSnapshot) []byte {
 	calls := make(map[string]string)
 	parseRawJSONView(original).Get("input").ForEach(func(_, item gjson.Result) bool {
-		if isOpenAIResponsesToolCallItemType(item.Get("type").Str) && item.Get("namespace").Str != "" {
+		typ := item.Get("type").Str
+		if isOpenAIResponsesToolCallItemType(typ) && item.Get("namespace").Str != "" && !hasDuplicateJSONObjectKeys(item) {
+			// The gateway also sanitizes invalid item IDs after stripping namespaces.
+			// Never reintroduce a removed ID when replaying a namespace.
+			if id := item.Get("id"); id.Type == gjson.String && shouldStripOpenAIResponsesInputItemID(typ, id.Str) {
+				clean, err := sjson.Delete(item.Raw, "id")
+				if err != nil {
+					return true
+				}
+				item = gjson.Parse(clean)
+			}
 			if stripped, err := sjson.Delete(item.Raw, "namespace"); err == nil {
+				// An ambiguous suffix must not supply the namespace for an earlier call.
+				if existing, found := calls[stripped]; found && existing != item.Raw {
+					calls[stripped] = ""
+					return true
+				}
 				calls[stripped] = item.Raw
 			}
 		}
 		return true
 	})
 	if len(calls) == 0 {
-		return nil
+		return body
 	}
 	var edits []jsonSpanEdit
 	added := 0
+	index := 0
 	input.ForEach(func(_, item gjson.Result) bool {
-		if item.Index-input.Index+added >= prefixBytes {
+		if len(prior.history) > 0 && index >= len(prior.history) {
 			return false
 		}
-		if raw, found := calls[item.Raw]; found {
+		if len(prior.history) == 0 && item.Index-input.Index+added >= prior.prefixBytes {
+			return false
+		}
+		index++
+		if raw := calls[item.Raw]; raw != "" {
 			if edit, ok := newJSONSpanEdit(item, raw); ok {
 				edits = append(edits, edit)
 				added += len(raw) - len(item.Raw)
@@ -166,8 +208,8 @@ func restoreCheckpointNamespaces(original, body []byte, input gjson.Result, pref
 		return true
 	})
 	updated, ok := applyJSONSpanEdits(body, edits)
-	if !ok || len(edits) == 0 {
-		return nil
+	if !ok {
+		return body
 	}
 	return updated
 }
