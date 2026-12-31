@@ -183,6 +183,7 @@
 
       <template v-if="activeTab === 'usage'">
         <UsageTable
+          :show-cache-hit-rate="true"
           :data="usageLogs"
           :loading="loading"
           :columns="visibleColumns"
